@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 from app import notifications
 from app.github_backup_status import render_status as render_github_backup_status
@@ -35,6 +36,7 @@ from app.postgres_test_alert_attempts import (
 )
 from rag import answerer
 from rag import timeout_metrics
+from rag.llm_client import chat_cancelled, check_chat_cancelled
 
 # Configure logging
 logging.basicConfig(
@@ -168,7 +170,8 @@ async def _run_chat_work(request: Request, *args):
             if message["type"] == "http.disconnect":
                 return
 
-    work = asyncio.create_task(_run_rag_work(_answer_chat, *args))
+    cancelled = Event()
+    work = asyncio.create_task(_run_rag_work(_answer_chat, *args, cancelled))
     disconnected = asyncio.create_task(wait_for_disconnect())
     try:
         done, _ = await asyncio.wait(
@@ -179,6 +182,9 @@ async def _run_chat_work(request: Request, *args):
             raise _ChatDisconnected
         return work.result()
     finally:
+        # Signal a running pipeline without interrupting its in-flight response:
+        # a late 429 must still establish the pause before admission is freed.
+        cancelled.set()
         # Cancelling work propagates to the executor future, dropping queued
         # jobs. Already-running synchronous work still owns the sole worker.
         # Also stop listening on success, timeout, or caller cancellation.
@@ -447,22 +453,27 @@ async def chat(query: Query, request: Request):
         return Answer(answer=text, timestamp=f"Last checked: {timestamp}", sources=[])
 
 
-def _answer_chat(query: Query, deadline: float, timeout_state=None):
+def _answer_chat(query: Query, deadline: float, timeout_state=None, cancelled=None):
     metrics_token = timeout_metrics.current_chat.set(timeout_state)
     token = answerer.chat_deadline.set(deadline)
+    cancellation_token = chat_cancelled.set(cancelled)
     try:
         answerer.check_chat_deadline()
+        check_chat_cancelled()
         if timeout_state is not None:
             timeout_state.phase("knowledge_base")
         rag_system = _load_rag_system()
         answerer.check_chat_deadline()
+        check_chat_cancelled()
         result = rag_system.answer_question(
             query.question, comprehension_level=query.comprehension_level.value,
         )
         answerer.check_chat_deadline()
+        check_chat_cancelled()
         _log_question(query.question, [source.get("url", "") for source in result.get("sources", [])])
         return result
     finally:
+        chat_cancelled.reset(cancellation_token)
         answerer.chat_deadline.reset(token)
         timeout_metrics.current_chat.reset(metrics_token)
 

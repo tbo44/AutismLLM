@@ -30,6 +30,16 @@ handler. Passing cancellation tests alone does not establish queue removal.
 then inject the disconnect without cancelling the route. Drain the worker
 before asserting that no abandoned provider call ran.
 
+Abandonment must stop later provider stages without interrupting the current
+response or freeing its worker.
+
+**Why:** An early successful response otherwise lets an abandoned chat continue
+through enhancement and synthesis; interrupting that response instead can lose
+a late 429 needed by the next chat.
+
+**How to apply:** Keep abandonment separate from transport cancellation, check it
+at stage boundaries, and verify that the next chat retains independent state.
+
 Timeout diagnostics describe the phase where waiting expired, not a proven root
 cause. Treat a user-facing deadline and a later provider timeout as one incident.
 

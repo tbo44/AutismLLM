@@ -587,6 +587,129 @@ def test_cancelled_chat_does_not_start_extra_provider_calls(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("stage", [0, 1], ids=["moderation", "enhancement"])
+@pytest.mark.parametrize("late_429", [False, True], ids=["success", "late-429"])
+@pytest.mark.parametrize("disconnect", [False, True], ids=["task-cancel", "browser-disconnect"])
+def test_abandoned_early_stage_stops_pipeline_without_freeing_worker(
+    transport_client, monkeypatch, stage, late_429, disconnect,
+):
+    from app import main
+
+    abandoned_question = "How do I apply for PIP?"
+    next_question = "What is an EHCP?"
+    replies = ['{"appropriate": true}', "education health care plan", "Ask your council about an EHCP."]
+    search = Mock(return_value=[search_hit("EHCP support", "https://www.gov.uk/children-with-special-educational-needs")])
+    monkeypatch.setattr(llm_module, "time", Mock(wraps=llm_module.time, monotonic=lambda: 100.0))
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        next_submitted = asyncio.Event()
+        release = Event()
+        incoming = asyncio.Queue()
+        sent = []
+        attempts = []
+        submit = main._rag_executor.submit
+
+        def observe_submission(func, *args, **kwargs):
+            future = submit(func, *args, **kwargs)
+            if func is main._answer_chat and args[0].question == next_question:
+                next_submitted.set()
+            return future
+
+        monkeypatch.setattr(main._rag_executor, "submit", observe_submission)
+
+        def respond(request):
+            index = len(attempts)
+            attempts.append(request)
+            if index < stage:
+                return _successful_completion_response(replies[index])
+            if index == stage:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(timeout=5), "Test never released early provider stage"
+                if late_429:
+                    return httpx.Response(429, headers={"Retry-After": "45"})
+                return _successful_completion_response(replies[index])
+            assert release.is_set(), "Next chat overlapped the abandoned provider call"
+            # Only the next chat may reach the provider after release.
+            messages = json.loads(request.content)["messages"]
+            assert next_question in messages[-1]["content"]
+            return _successful_completion_response(replies[index - stage - 1])
+
+        async def receive():
+            return await incoming.get()
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1", "method": "POST", "scheme": "http",
+            "path": "/chat", "raw_path": b"/chat", "query_string": b"",
+            "root_path": "", "headers": [(b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 123), "server": ("test", 80),
+        }
+        await incoming.put({
+            "type": "http.request",
+            "body": json.dumps({"question": abandoned_question}).encode(),
+            "more_body": False,
+        })
+        with httpx.Client(transport=httpx.MockTransport(respond)) as provider:
+            llm_client = transport_client(provider)
+            chat_client(monkeypatch, llm_client, search)
+            log_question = Mock()
+            monkeypatch.setattr(main, "_log_question", log_question)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+            ) as api:
+                abandoned = asyncio.create_task(main.app(scope, receive, send))
+                queued = None
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=2)
+                    if disconnect:
+                        await incoming.put({"type": "http.disconnect"})
+                        await asyncio.wait_for(asyncio.shield(abandoned), timeout=2)
+                        assert not abandoned.cancelled()
+                        assert sent[0]["status"] == 499
+                    else:
+                        abandoned.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await asyncio.wait_for(abandoned, timeout=2)
+                    queued = asyncio.create_task(api.post("/chat", json={"question": next_question}))
+                    await asyncio.wait_for(next_submitted.wait(), timeout=2)
+                    assert not queued.done(), "The in-flight call must retain the worker"
+                    assert len(attempts) == stage + 1
+                    assert not llm_client.is_rate_limited()
+                    search.assert_not_called()
+                    log_question.assert_not_called()
+                finally:
+                    release.set()
+                    if not abandoned.done():
+                        abandoned.cancel()
+                    await asyncio.wait_for(asyncio.gather(
+                        *[task for task in (abandoned, queued) if task is not None],
+                        return_exceptions=True,
+                    ), timeout=2)
+                    await asyncio.wait_for(main._run_rag_work(lambda: None), timeout=2)
+
+                response = queued.result()
+                assert response.status_code == 200
+                log_question.assert_called_once()
+                assert log_question.call_args.args[0] == next_question
+                if late_429:
+                    assert "temporarily unavailable due to a rate limit" in response.json()["answer"]
+                    assert llm_client.rate_limit_remaining_seconds() == 45
+                    assert len(attempts) == stage + 1
+                    search.assert_not_called()
+                else:
+                    assert response.json()["answer"] == replies[2]
+                    assert not llm_client.is_rate_limited()
+                    assert len(attempts) == stage + 4
+                    search.assert_called_once_with(replies[1], n_results=8, authority_boost=True)
+
+    asyncio.run(scenario())
+
+
 def test_background_warmup_keeps_cooldown_from_first_chat(transport_client, monkeypatch):
     from app import main
 

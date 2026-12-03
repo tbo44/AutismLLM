@@ -25,7 +25,7 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from contextvars import ContextVar
 from functools import partial
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import List, Dict, Any, Optional, Union
 
@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 PROVIDER_STAGE_TIMEOUT_SECONDS = 20.0
 _provider_deadline: ContextVar[float | None] = ContextVar("provider_deadline", default=None)
+chat_cancelled: ContextVar[Event | None] = ContextVar("chat_cancelled", default=None)
 _MAX_PROVIDER_RETRY_AFTER_SECONDS = 300
 _SHORT_WEEKDAY = "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
 _LONG_WEEKDAY = "(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
@@ -74,6 +75,14 @@ def _provider_retry_after_seconds(headers: httpx.Headers) -> float:
     else:
         return 0.0
     return max(0.0, min(delay, _MAX_PROVIDER_RETRY_AFTER_SECONDS))
+
+
+def check_chat_cancelled() -> None:
+    """Stop between stages, never while a response could still report a 429."""
+    cancelled = chat_cancelled.get()
+    if cancelled is not None and cancelled.is_set():
+        # BaseException, so provider/retrieval fallback handlers cannot swallow it.
+        raise asyncio.CancelledError()
 
 
 def _remaining_provider_seconds() -> float:
@@ -278,6 +287,7 @@ class UKAutismLLMClient:
         logger.info(f"LLM client ready  model={self.model}  temp={self.temperature}  top_p={self.top_p}")
 
     def _complete(self, stage: str, **kwargs):
+        check_chat_cancelled()
         deadline = monotonic() + PROVIDER_STAGE_TIMEOUT_SECONDS
         request_deadline = chat_deadline.get()
         if request_deadline is not None:
@@ -289,6 +299,7 @@ class UKAutismLLMClient:
                 try:
                     response = self.client.chat.completions.create(**kwargs)
                     _remaining_provider_seconds()
+                    check_chat_cancelled()
                     return response
                 except (ChatTimeout, openai.APITimeoutError, httpx.TimeoutException) as e:
                     timeout_metrics.record_provider_timeout()
