@@ -2,9 +2,11 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import gzip
 from pathlib import Path
 import subprocess
 from threading import Event
+from time import monotonic
 from unittest.mock import Mock
 
 import httpx
@@ -166,3 +168,165 @@ def test_chat_browser_timeout_and_recovery():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "chat timeout and retry verified"
+
+
+@pytest.mark.parametrize("stage", [0, 1, 2], ids=["moderation", "enhancement", "synthesis"])
+@pytest.mark.parametrize("budget", ["chat", "stage"])
+def test_trickling_response_closes_before_queued_chat_starts(
+    provider_for, monkeypatch, stage, budget,
+):
+    """Reads keep arriving, but cannot keep the single worker indefinitely."""
+    async def scenario():
+        entered = Event()
+        closed = Event()
+        attempts = []
+        chunks = []
+        replies = ['{"appropriate": true}', "PIP application", ANSWER_TEXT]
+
+        class TricklingBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                while True:
+                    await asyncio.sleep(0.01)
+                    chunks.append(b" ")
+                    yield b" "
+
+            async def aclose(self):
+                # Exercise cleanup as well as cancellation of the body read.
+                await asyncio.sleep(0.01)
+                closed.set()
+
+        async def respond(request):
+            index = len(attempts)
+            attempts.append(request)
+            if index < stage:
+                return _completion(replies[index])
+            if index == stage:
+                entered.set()
+                return httpx.Response(200, stream=TricklingBody())
+            assert closed.is_set(), "Next request began before the expired connection closed"
+            return _completion(replies[(index - stage - 1) % 3])
+
+        monkeypatch.setattr(main, "_CHAT_TIMEOUT_SECONDS", 0.2 if budget == "chat" else 2)
+        monkeypatch.setattr(llm_client, "PROVIDER_STAGE_TIMEOUT_SECONDS", 0.2 if budget == "stage" else 2)
+        transport = llm_client._DeadlineTransport(transport=httpx.MockTransport(respond))
+        with ThreadPoolExecutor(max_workers=1) as worker, httpx.Client(transport=transport) as http:
+            monkeypatch.setattr(main, "_rag_executor", worker)
+            llm = provider_for(http)
+            chat_client(monkeypatch, llm, Mock(return_value=[SOURCE]))
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+            ) as api:
+                start = monotonic()
+                first = asyncio.create_task(api.post("/chat", json=QUESTION))
+                assert await asyncio.to_thread(entered.wait, 1)
+                # Give the queued visitor a fresh full budget without changing
+                # the deadline captured by the running chat.
+                monkeypatch.setattr(main, "_CHAT_TIMEOUT_SECONDS", 2)
+                queued = asyncio.create_task(api.post("/chat", json=QUESTION))
+                first_response, next_response = await asyncio.wait_for(
+                    asyncio.gather(first, queued), timeout=1.5,
+                )
+                _assert_timeout(first_response)
+                assert next_response.json()["answer"] == ANSWER_TEXT
+                assert monotonic() - start < 1.5
+                assert closed.is_set()
+                assert len(chunks) > 1, "Mock must trickle rather than simply stall"
+                assert len(attempts) == stage + 4, "Expired stages must not retry"
+                assert not llm.is_rate_limited()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stage", [0, 1, 2], ids=["moderation", "enhancement", "synthesis"])
+@pytest.mark.parametrize("close_mode", ["normal", "timeout", "socket-error"])
+def test_trickling_429_keeps_cooldown_and_retry_after(
+    provider_for, monkeypatch, stage, close_mode,
+):
+    closed = Event()
+    attempts = []
+    replies = ['{"appropriate": true}', "PIP application", ANSWER_TEXT]
+
+    class RateLimitedBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            pytest.fail("A 429 body must not be read before applying cooldown")
+            yield b""  # Make this an async generator.
+
+        async def aclose(self):
+            try:
+                if close_mode == "timeout":
+                    await asyncio.sleep(10)
+                if close_mode == "socket-error":
+                    raise httpx.ReadError("connection closed during cleanup")
+            finally:
+                closed.set()
+
+    async def respond(request):
+        index = len(attempts)
+        attempts.append(request)
+        if index < stage:
+            return _completion(replies[index])
+        assert index == stage, "Received 429 must never retry"
+        return httpx.Response(
+            429, headers={"Retry-After": "45", "x-should-retry": "true"},
+            stream=RateLimitedBody(),
+        )
+
+    monkeypatch.setattr(llm_client, "PROVIDER_STAGE_TIMEOUT_SECONDS", 0.15)
+    transport = llm_client._DeadlineTransport(transport=httpx.MockTransport(respond))
+    with httpx.Client(transport=transport) as http:
+        llm = provider_for(http)
+        api = chat_client(monkeypatch, llm, Mock(return_value=[SOURCE]))
+        start = monotonic()
+        for _ in range(2):
+            assert api.post("/chat", json=QUESTION).json()["answer"] == UNAVAILABLE
+        assert monotonic() - start < 1.5
+        assert closed.is_set()
+        assert len(attempts) == stage + 1
+        assert 30 < llm.rate_limit_remaining_seconds() <= 45
+
+
+def test_connection_wait_is_cancelled_before_another_attempt(provider_for, monkeypatch):
+    closed = Event()
+    attempts = []
+
+    async def respond(request):
+        attempts.append(request)
+        try:
+            await asyncio.sleep(10)  # No headers have arrived yet.
+        finally:
+            closed.set()
+        pytest.fail("The expired connection should have been cancelled")
+
+    monkeypatch.setattr(llm_client, "PROVIDER_STAGE_TIMEOUT_SECONDS", 0.15)
+    transport = llm_client._DeadlineTransport(transport=httpx.MockTransport(respond))
+    with httpx.Client(transport=transport) as http:
+        llm = provider_for(http)
+        api = chat_client(monkeypatch, llm, Mock(return_value=[SOURCE]))
+        _assert_timeout(api.post("/chat", json=QUESTION))
+        assert closed.is_set()
+        assert len(attempts) == 1
+        assert not llm.is_rate_limited()
+
+
+def test_compressed_provider_responses_decode_once(provider_for, monkeypatch):
+    replies = iter(['{"appropriate": true}', "PIP application", ANSWER_TEXT])
+
+    class CompressedBody(httpx.AsyncByteStream):
+        def __init__(self, content):
+            self.content = gzip.compress(content)
+
+        async def __aiter__(self):
+            yield self.content[:10]
+            yield self.content[10:]
+
+    async def respond(request):
+        return httpx.Response(
+            200, headers={"Content-Encoding": "gzip", "Content-Type": "application/json"},
+            stream=CompressedBody(_completion(next(replies)).content),
+        )
+
+    transport = llm_client._DeadlineTransport(transport=httpx.MockTransport(respond))
+    with httpx.Client(transport=transport) as http:
+        llm = provider_for(http)
+        api = chat_client(monkeypatch, llm, Mock(return_value=[SOURCE]))
+        assert api.post("/chat", json=QUESTION).json()["answer"] == ANSWER_TEXT

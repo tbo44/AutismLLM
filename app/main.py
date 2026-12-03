@@ -148,8 +148,9 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 
 async def _run_rag_work(func, *args):
     # Don't shield this await: cancellation can drop work that's still queued.
-    # A running call keeps the sole worker until it exits, so a late HTTP 429
-    # sets the provider cooldown before the next chat can start.
+    # A running call keeps the sole worker through provider transport deadline
+    # cancellation and connection cleanup. An already-received HTTP 429 sets
+    # the cooldown before the next chat can start; never free admission early.
     return await asyncio.get_running_loop().run_in_executor(_rag_executor, func, *args)
 
 

@@ -14,6 +14,7 @@ Provider selection (priority order):
     - Otherwise                                                  → Ollama (local, Qwen default)
 """
 
+import asyncio
 import os
 import json
 import logging
@@ -110,10 +111,71 @@ class _BudgetedOpenAI(OpenAI):
         return delay
 
 
+class _DeadlineTransport(httpx.BaseTransport):
+    """Bridge the synchronous SDK to cancellable, per-attempt async I/O.
+
+    Each attempt owns its async client and connection. Waiting for cancellation
+    and client cleanup here (in the RAG worker) prevents the next chat from
+    starting while an expired connection is still reading.
+    """
+
+    def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None):
+        self._transport = transport
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        remaining = _remaining_provider_seconds()
+        received = []
+
+        async def exchange():
+            # A fresh client avoids sharing an async pool across worker event
+            # loops. Default HTTPX proxy/TLS settings still apply.
+            async with httpx.AsyncClient(transport=self._transport) as client:
+                async_request = httpx.Request(
+                    request.method, request.url, headers=request.headers,
+                    content=request.read(), extensions=request.extensions,
+                )
+                response = await client.send(async_request, stream=True)
+                received.append(response)
+                try:
+                    # A 429 is actionable at headers. Never let a stalled error
+                    # body hide it, or postpone starting the shared cooldown.
+                    # Keep wire bytes: the outer sync response performs content
+                    # decoding once (including providers that gzip their JSON).
+                    headers = httpx.Headers(response.headers)
+                    if response.status_code == 429:
+                        content = b""
+                    elif response.is_stream_consumed:
+                        # Injected transports may return pre-decoded content.
+                        content = response.content
+                        headers.pop("content-encoding", None)
+                        headers.pop("content-length", None)
+                    else:
+                        content = b"".join([chunk async for chunk in response.aiter_raw()])
+                    return httpx.Response(
+                        response.status_code, headers=headers, content=content,
+                    )
+                finally:
+                    await response.aclose()
+
+        async def run():
+            try:
+                return await asyncio.wait_for(exchange(), timeout=remaining)
+            except (TimeoutError, httpx.HTTPError) as exc:
+                # Cleanup can itself encounter the deadline or a socket error.
+                # Keep a real 429 already received, including its Retry-After.
+                if received and received[0].status_code == 429:
+                    return httpx.Response(429, headers=received[0].headers, content=b"")
+                if isinstance(exc, TimeoutError):
+                    raise httpx.ReadTimeout("Provider wall-clock deadline exceeded", request=request) from exc
+                raise
+
+        return asyncio.run(run())
+
+
 def _build_openai_client(*, http_client: httpx.Client | None = None) -> OpenAI:
     build_client = partial(
         _BudgetedOpenAI,
-        http_client=http_client,
+        http_client=http_client if http_client is not None else httpx.Client(transport=_DeadlineTransport()),
         timeout=httpx.Timeout(PROVIDER_STAGE_TIMEOUT_SECONDS, connect=5.0),
     )
     provider     = os.environ.get("LLM_PROVIDER", "").strip().lower()

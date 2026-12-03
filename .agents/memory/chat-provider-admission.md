@@ -11,4 +11,10 @@ Keep one provider-backed answer pipeline at a time per server process unless exp
 
 Treat the user-facing deadline and the end of a synchronous provider call as separate events. Socket timeouts are per phase or read, and a response can arrive after the user sees a timeout. Reject new provider attempts after the deadline, but keep the running worker occupied until it exits and record a real 429 even if it arrived late.
 
+Use cancellable async connection I/O behind the synchronous pipeline, rather than freeing admission when a timer stops waiting for a thread. Preserve a 429 from its headers without waiting for its body.
+
+**Why:** A provider can trickle bytes indefinitely under a per-read timeout. Abandoning its thread does not stop that connection, and a stalled error body must not hide a known rate limit. Connection cleanup must finish before releasing the worker.
+
+**How to apply:** When changing the SDK or transport, verify deadline cancellation with a trickling stream and ensure the next chat starts only after closure. Keep Retry-After and the shared cooldown when the deadline interrupts cleanup after 429 headers.
+
 Keep crisis guidance outside the whole knowledge-base queue, not just ahead of calls to the provider or in the error fallback. A stalled initialization never reaches either of those checks. Verify that a crisis request completes before releasing the blocked worker, while ordinary questions still wait their turn.

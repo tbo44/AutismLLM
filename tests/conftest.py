@@ -44,7 +44,9 @@ def pytest_configure(config):
     config.add_cleanup(patch.undo)
     sdk_request = OpenAI.request
     network_request = httpx.HTTPTransport.handle_request
+    async_network_request = httpx.AsyncHTTPTransport.handle_async_request
     mock_request = httpx.MockTransport.handle_request
+    async_mock_request = httpx.MockTransport.handle_async_request
     limit = config.getoption(_REQUEST_LIMIT_OPTION)
     used = 0
     budget_lock = Lock()
@@ -93,9 +95,27 @@ def pytest_configure(config):
             reserve_live_attempt()
         return mock_request(transport, request)
 
+    async def guard_async_network_request(transport, request):
+        if _in_llm_request.get():
+            if not _allow_live_llm:
+                pytest.fail(
+                    "Live LLM request blocked. Use a provider stub or httpx.MockTransport "
+                    "in routine tests, or mark an intentional live check with pytest.mark.llm_live.",
+                    pytrace=False,
+                )
+            reserve_live_attempt()
+        return await async_network_request(transport, request)
+
+    async def guard_async_mock_request(transport, request):
+        if _in_llm_request.get() and _allow_live_llm:
+            reserve_live_attempt()
+        return await async_mock_request(transport, request)
+
     patch.setattr(OpenAI, "request", track_llm_request)
     patch.setattr(httpx.HTTPTransport, "handle_request", guard_network_request)
     patch.setattr(httpx.MockTransport, "handle_request", guard_mock_request)
+    patch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", guard_async_network_request)
+    patch.setattr(httpx.MockTransport, "handle_async_request", guard_async_mock_request)
 
 
 @pytest.hookimpl(hookwrapper=True)
