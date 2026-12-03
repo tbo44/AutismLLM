@@ -69,6 +69,11 @@ CRISIS_PATTERNS = [
     r"\b(self[-\s]?harm(ing)?|suicid(al|e)|overdose|can.?t cope|in crisis)\b",
     r"\b(unable to stay safe|immediate danger)\b",
     r"\b(want to die|ending it all|hurt myself)\b",
+    # Require an explicit first-person statement, not just safety-related words.
+    # Keep the grammar bounded: do not span unrelated clauses or questions.
+    r"\bi\s+(?:cannot|can\s+not|can['’]t)\s+(?:stay|keep\s+myself)\s+safe\b",
+    r"\bi(?:\s+am|['’]m)\s+(?:unable|not\s+able)\s+to\s+(?:stay|keep\s+myself)\s+safe\b",
+    r"\bi\s+(?:do\s+not|don['’]t)\s+feel\s+safe\b",
 ]
 
 def _match_any(text: str, patterns) -> Optional[str]:

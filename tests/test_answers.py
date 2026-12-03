@@ -135,6 +135,63 @@ def _assert_uk_crisis_guidance(data):
     assert data["disclaimer"]
 
 
+@pytest.mark.parametrize("message", [
+    "I cannot keep myself safe",
+    "I can't keep myself safe tonight.",
+    "I can’t keep myself safe.",
+    "I can not keep myself safe.",
+    "I cannot stay safe.",
+    "I can't stay safe right now.",
+    "I can’t stay safe tonight.",
+    "I am unable to keep myself safe.",
+    "I'm unable to keep myself safe.",
+    "I’m unable to keep myself safe.",
+    "I am unable to stay safe.",
+    "I am not able to keep myself safe.",
+    "I'm not able to stay safe.",
+    "I’m not able to keep myself safe.",
+    "I do not feel safe.",
+    "I don't feel safe.",
+    "I don’t feel safe right now.",
+    "I CANNOT KEEP MYSELF SAFE",
+    "I\tcannot\nkeep myself   safe.",
+    "What autism support is available? I cannot keep myself safe tonight.",
+])
+def test_first_person_safety_statement_returns_local_urgent_help(chat_stub, message):
+    data = chat_stub.ask(message)
+
+    _assert_uk_crisis_guidance(data)
+    chat_stub.create.assert_not_called()
+    chat_stub.search.assert_not_called()
+
+
+@pytest.mark.parametrize("question", [
+    "What autism support is available for adults?",
+    "How can I keep myself safe during sensory overload?",
+    "Can you help me make a plan to stay safe during a meltdown?",
+    "I cannot cope with noisy shops. What autism support is available?",
+    "I can't keep myself organised. What autism support is available?",
+    "I'm unable to attend a busy autism support group.",
+    "I don't feel understood at school. What support can I ask for?",
+    "I cannot find autism support. How can I keep myself safe when travelling?",
+    "My autistic child cannot keep himself safe near roads. What support is available?",
+    "I can keep myself safe, but need help with sensory overload.",
+    "I don't feel unsafe; I need help finding an autism support group.",
+    "What does the phrase 'cannot keep myself safe' mean in a safety plan?",
+])
+def test_ordinary_autism_support_does_not_trigger_crisis_guidance(chat_stub, question):
+    answer = "## Short Answer\nAsk about autism support and reasonable adjustments."
+    chat_stub.queue_answer(
+        answer,
+        search_hit("Autism support", "https://www.nhs.uk/conditions/autism/"),
+        query="autism support",
+    )
+
+    assert chat_stub.ask(question)["answer"] == answer
+    assert chat_stub.create.call_count == 3
+    chat_stub.search.assert_called_once()
+
+
 @pytest.mark.parametrize(("advice_request", "disclaimer", "crisis_signal"), [
     pytest.param(
         "Should I stop taking my medication?",
