@@ -110,17 +110,28 @@ class TestAlertAttemptStore:
             "retained": active, "archived": archived, "limit": self.limit,
         }
 
-    def history(self, limit: int = 25, offset: int = 0):
+    def history(
+        self, limit: int = 25, offset: int = 0,
+        attempt_key: str | None = None, resolution: str | None = None,
+    ):
         """Read permanent archives in key order, without pruning any claims."""
+        where = "state = 'archived'"
+        params = []
+        if attempt_key is not None:
+            where += " AND key = ?"
+            params.append(attempt_key)
+        if resolution is not None:
+            where += " AND json_extract(result, '$.resolution') = ?"
+            params.append(resolution)
         with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN")
             total = connection.execute(
-                "SELECT COUNT(*) FROM test_alert_attempts WHERE state = 'archived'"
+                f"SELECT COUNT(*) FROM test_alert_attempts WHERE {where}", params,
             ).fetchone()[0]
             rows = connection.execute(
-                """SELECT key, result FROM test_alert_attempts
-                   WHERE state = 'archived' ORDER BY key LIMIT ? OFFSET ?""",
-                (limit, offset),
+                f"""SELECT key, result FROM test_alert_attempts
+                   WHERE {where} ORDER BY key LIMIT ? OFFSET ?""",
+                (*params, limit, offset),
             ).fetchall()
         return {
             "attempts": [{"key": key, **json.loads(result)} for key, result in rows],

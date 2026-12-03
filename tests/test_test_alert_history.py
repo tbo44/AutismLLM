@@ -36,10 +36,17 @@ def test_history_authorization_validation_and_storage_failure(history_store, mon
                 ({}, 401), ({"Authorization": "Bearer wrong"}, 403),
                 ({"Authorization": "Basic history-test-token"}, 403),
             ]:
-                assert (await client.get(path, headers=auth)).status_code == status
+                assert (await client.get(
+                    path, params={"attempt_key": "some-key", "resolution": "unknown"},
+                    headers=auth,
+                )).status_code == status
             read.assert_not_called()
             auth = {"Authorization": "Bearer history-test-token"}
-            for query in ["limit=0", "limit=101", "limit=-1", "limit=abc", "offset=-1", "offset=abc"]:
+            for query in [
+                "limit=0", "limit=101", "limit=-1", "limit=abc", "offset=-1", "offset=abc",
+                "attempt_key=", "attempt_key=" + "k" * 129,
+                "resolution=", "resolution=sent", "resolution=DELIVERED",
+            ]:
                 assert (await client.get(path + "?" + query, headers=auth)).status_code == 422
             read.assert_not_called()
             assert (await client.get(path, headers=auth)).json() == {
@@ -102,6 +109,67 @@ def test_history_pagination_original_outcomes_and_permanent_protection(history_s
             assert store.review()["archived"] == 3
             assert store.read("pending-attempt") == ("pending", None)
             assert store.read("uncertain-attempt") == ("uncertain", None)
+
+    asyncio.run(scenario())
+
+
+def test_history_filters_and_filtered_pagination(history_store):
+    store, _ = history_store
+    originals = []
+    for key, outcome in [
+        ("a-review", "delivered"), ("b-review", "unknown"), ("c-review", "delivered"),
+        ("d-review", "not_found"), ("e-review", "delivered"), ("literal_%'--", "unknown"),
+    ]:
+        store.claim(key)
+        result = store.resolve(key, outcome)
+        assert store.resolve(key, "not_found") == result
+        originals.append({"key": key, **result})
+    store.claim("pending-review")
+    store.claim("completed-review")
+    store.finish("completed-review", {"sent": True})
+    before = {key: store.read(key) for key in [
+        *(row["key"] for row in originals), "pending-review", "completed-review",
+    ]}
+    main._test_alert_store = TestAlertAttemptStore(store.path, ttl=-1)
+
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+        ) as client:
+            cases = [
+                ({}, originals),
+                ({"attempt_key": "c-review"}, [originals[2]]),
+                ({"attempt_key": "review"}, []),
+                ({"attempt_key": "C-review"}, []),
+                ({"attempt_key": "missing-review"}, []),
+                ({"attempt_key": "pending-review"}, []),
+                ({"attempt_key": "completed-review"}, []),
+                ({"attempt_key": "literal_%'--"}, [originals[5]]),
+                ({"attempt_key": "' OR 1=1 --"}, []),
+                ({"resolution": "delivered"}, originals[::2][:3]),
+                ({"resolution": "not_found"}, [originals[3]]),
+                ({"resolution": "unknown"}, [originals[1], originals[5]]),
+                ({"attempt_key": "a-review", "resolution": "delivered"}, [originals[0]]),
+                ({"attempt_key": "a-review", "resolution": "unknown"}, []),
+            ]
+            for filters, matches in cases:
+                for offset in (0, 2, 4, 8):
+                    response = await client.get(
+                        "/admin/alerts/test/attempts/history",
+                        params={**filters, "limit": 2, "offset": offset},
+                        headers={"Authorization": "Bearer history-test-token"},
+                    )
+                    assert response.status_code == 200
+                    assert response.json() == {
+                        "attempts": matches[offset:offset + 2], "total": len(matches),
+                        "offset": offset, "limit": 2,
+                    }
+            assert {key: store.read(key) for key in before} == before
+            for row in originals:
+                assert not store.claim(row["key"])
+                assert store.read(row["key"]) == ("archived", {
+                    k: v for k, v in row.items() if k != "key"
+                })
 
     asyncio.run(scenario())
 

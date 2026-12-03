@@ -1389,7 +1389,19 @@ def _render_admin_html(
     <p>Read-only history, ordered by attempt key. Outcomes record the original manual
        inbox review, not delivery confirmation. Original keys stay permanently protected.
        Viewing history never sends email.</p>
-    <button id="testAttemptHistoryRefresh" class="test-alert-btn" onclick="loadTestAlertHistory(0)">Refresh history</button>
+    <form onsubmit="loadTestAlertHistory(0); return false;">
+      <label for="testAttemptHistoryKey">Exact attempt key</label>
+      <input id="testAttemptHistoryKey" type="text" maxlength="128" autocomplete="off">
+      <label for="testAttemptHistoryOutcome">Original inbox outcome</label>
+      <select id="testAttemptHistoryOutcome">
+        <option value="">All outcomes</option>
+        <option value="delivered">Email found</option>
+        <option value="not_found">Email not found</option>
+        <option value="unknown">Still uncertain</option>
+      </select>
+      <button id="testAttemptHistoryRefresh" type="submit" class="test-alert-btn">Apply / refresh history</button>
+      <button id="testAttemptHistoryClear" type="button" class="test-alert-btn" onclick="clearTestAlertHistoryFilters()">Clear filters</button>
+    </form>
     <p id="testAttemptHistoryMsg" role="status"></p>
     <div class="cache-page-list">
       <table aria-label="Archived test-email outcomes">
@@ -3011,10 +3023,14 @@ async def admin_test_alert_history(
     authorization: str | None = Header(default=None),
     limit: int = QueryParam(default=25, ge=1, le=100),
     offset: int = QueryParam(default=0, ge=0),
+    attempt_key: str | None = QueryParam(default=None, min_length=1, max_length=128),
+    resolution: Literal["delivered", "not_found", "unknown"] | None = QueryParam(default=None),
 ):
     _verify_admin_token(authorization)
     try:
-        return await asyncio.to_thread(_test_alert_store.history, limit, offset)
+        return await asyncio.to_thread(
+            _test_alert_store.history, limit, offset, attempt_key, resolution,
+        )
     except Exception:
         logger.exception("Could not review archived test email attempts.")
         raise HTTPException(status_code=503, detail="Test email attempt storage unavailable.")

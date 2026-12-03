@@ -4,16 +4,16 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 class Element {
-  constructor() { this.children = []; this.disabled = false; this._text = ''; }
+  constructor() { this.children = []; this.disabled = false; this._text = ''; this.value = ''; }
   set textContent(text) { this._text = text; this.children = []; }
   get textContent() { return this._text; }
   appendChild(child) { this.children.push(child); }
 }
 const elements = {};
-for (const suffix of ['Msg', 'Rows', 'Refresh', 'Previous', 'Next']) {
+for (const suffix of ['Msg', 'Rows', 'Refresh', 'Previous', 'Next', 'Key', 'Outcome', 'Clear']) {
   elements['testAttemptHistory' + suffix] = new Element();
 }
-let response, status = 200, calls = [], removed = [];
+let response, status = 200, calls = [], removed = [], hold;
 const sandbox = {
   document: {
     getElementById: id => elements[id],
@@ -28,6 +28,7 @@ const sandbox = {
     assert.equal(options.headers.Authorization, 'Bearer mock-history-token');
     assert.equal(options.method, undefined); // History must only GET, never send/resolve.
     assert.match(path, /^\/admin\/alerts\/test\/attempts\/history\?/);
+    if (hold) { await hold; }
     return {ok: status === 200, status, json: async () => response};
   },
 };
@@ -64,6 +65,37 @@ const el = suffix => elements['testAttemptHistory' + suffix];
   response = {...response, offset: 0};
   await sandbox.loadTestAlertHistory(0);
   assert.equal(el('Previous').disabled, true);
+  el('Key').value = '  exact&key_%  ';
+  el('Outcome').value = 'not_found';
+  response = {...response, attempts: [], total: 30, offset: 0};
+  await sandbox.loadTestAlertHistory(25);
+  assert.match(calls.at(-1).path, /offset=0&attempt_key=exact%26key_%25&resolution=not_found$/);
+  assert.equal(el('Previous').disabled, true);
+  response = {...response, offset: 25};
+  await sandbox.loadTestAlertHistory(25);
+  assert.match(calls.at(-1).path, /offset=25&attempt_key=exact%26key_%25&resolution=not_found$/);
+  assert.equal(el('Next').disabled, true);
+  el('Outcome').value = 'unknown';
+  response = {...response, offset: 0, total: 0};
+  await sandbox.loadTestAlertHistory(25);
+  assert.match(calls.at(-1).path, /offset=0&attempt_key=exact%26key_%25&resolution=unknown$/);
+  assert.match(el('Msg').textContent, /match these filters/);
+  assert.equal(el('Previous').disabled, true);
+  let release;
+  hold = new Promise(resolve => { release = resolve; });
+  const loading = sandbox.loadTestAlertHistory(0);
+  for (const suffix of ['Key', 'Outcome', 'Clear', 'Refresh', 'Previous', 'Next']) {
+    assert.equal(el(suffix).disabled, true);
+  }
+  const count = calls.length;
+  await sandbox.loadTestAlertHistory(25);
+  await sandbox.clearTestAlertHistoryFilters();
+  assert.equal(calls.length, count);
+  release(); await loading; hold = null;
+  await sandbox.clearTestAlertHistoryFilters();
+  assert.equal(el('Key').value, '');
+  assert.equal(el('Outcome').value, '');
+  assert.match(calls.at(-1).path, /offset=0$/);
   status = 403; response = {detail: 'Invalid admin token.'};
   await sandbox.loadTestAlertHistory(25);
   assert.equal(el('Rows').children.length, 0);
@@ -72,6 +104,9 @@ const el = suffix => elements['testAttemptHistory' + suffix];
   assert.equal(sandbox._crawlToken, '');
   assert.equal(el('Next').disabled, true);
   assert.equal(el('Refresh').disabled, false);
+  for (const suffix of ['Key', 'Outcome', 'Clear']) {
+    assert.equal(el(suffix).disabled, false);
+  }
   status = 503; response = {detail: 'Test email attempt storage unavailable.'};
   await sandbox.loadTestAlertHistory(0);
   assert.equal(el('Msg').textContent, response.detail);

@@ -208,6 +208,54 @@ def test_read_only_history_paginates_original_archives(store, monkeypatch):
     delivery.assert_not_called()
 
 
+def test_history_filters_preserve_original_reviews_and_claims(store, never_deliver):
+    originals = []
+    for key, outcome in [
+        ("a-review", "delivered"), ("b-review", "unknown"), ("c-review", "delivered"),
+        ("d-review", "not_found"), ("e-review", "delivered"), ("literal_%'--", "unknown"),
+    ]:
+        store.claim(key)
+        result = store.resolve(key, outcome)
+        assert store.resolve(key, "not_found") == result
+        originals.append({"key": key, **result})
+    store.claim("pending-review")
+    store.claim("completed-review")
+    store.finish("completed-review", RESULT)
+    before = {key: store.read(key) for key in [
+        *(row["key"] for row in originals), "pending-review", "completed-review",
+    ]}
+    restarted = PostgresTestAlertAttemptStore(store._database_url, ttl=-1)
+    cases = [
+        ({}, originals),
+        ({"attempt_key": "c-review"}, [originals[2]]),
+        ({"attempt_key": "review"}, []),
+        ({"attempt_key": "C-review"}, []),
+        ({"attempt_key": "missing-review"}, []),
+        ({"attempt_key": "pending-review"}, []),
+        ({"attempt_key": "completed-review"}, []),
+        ({"attempt_key": "literal_%'--"}, [originals[5]]),
+        ({"attempt_key": "' OR 1=1 --"}, []),
+        ({"resolution": "delivered"}, originals[::2][:3]),
+        ({"resolution": "not_found"}, [originals[3]]),
+        ({"resolution": "unknown"}, [originals[1], originals[5]]),
+        ({"attempt_key": "a-review", "resolution": "delivered"}, [originals[0]]),
+        ({"attempt_key": "a-review", "resolution": "unknown"}, []),
+    ]
+    for filters, matches in cases:
+        for offset in (0, 2, 4, 8):
+            assert restarted.history(2, offset, **filters) == {
+                "attempts": matches[offset:offset + 2], "total": len(matches),
+                "offset": offset, "limit": 2,
+            }
+    assert {key: store.read(key) for key in before} == before
+    for row in originals:
+        assert not restarted.claim(row["key"])
+        assert store.read(row["key"]) == ("archived", {
+            k: v for k, v in row.items() if k != "key"
+        })
+    never_deliver.assert_not_called()
+
+
 def _worker(url, disk, mode, pipe, start=None, key="independent-attempt", limit=1024):
     """Fresh interpreter and private filesystem, but the same durable database."""
     os.chdir(disk)

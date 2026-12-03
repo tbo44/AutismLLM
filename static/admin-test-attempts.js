@@ -21,6 +21,14 @@ async function testAttemptRequest(path, options) {
 
 var _testAttemptHistoryOffset = 0;
 var _testAttemptHistoryLoading = false;
+var _testAttemptHistoryFilters = '';
+
+function clearTestAlertHistoryFilters() {
+  if (_testAttemptHistoryLoading) { return; }
+  document.getElementById('testAttemptHistoryKey').value = '';
+  document.getElementById('testAttemptHistoryOutcome').value = '';
+  return loadTestAlertHistory(0);
+}
 
 async function loadTestAlertHistory(offset) {
   if (_testAttemptHistoryLoading) { return; }
@@ -30,12 +38,20 @@ async function loadTestAlertHistory(offset) {
   var refresh = document.getElementById('testAttemptHistoryRefresh');
   var previous = document.getElementById('testAttemptHistoryPrevious');
   var next = document.getElementById('testAttemptHistoryNext');
+  var key = document.getElementById('testAttemptHistoryKey');
+  var outcome = document.getElementById('testAttemptHistoryOutcome');
+  var clear = document.getElementById('testAttemptHistoryClear');
+  var filters = (key.value.trim() ? '&attempt_key=' + encodeURIComponent(key.value.trim()) : '') +
+    (outcome.value ? '&resolution=' + encodeURIComponent(outcome.value) : '');
+  if (filters !== _testAttemptHistoryFilters) { offset = 0; }
+  _testAttemptHistoryFilters = filters;
   refresh.disabled = previous.disabled = next.disabled = true;
+  key.disabled = outcome.disabled = clear.disabled = true;
   rows.textContent = '';
   msg.textContent = 'Loading archived history…';
   try {
     var body = await testAttemptRequest('/admin/alerts/test/attempts/history?limit=25&offset=' +
-      Math.max(0, offset || 0));
+      Math.max(0, offset || 0) + filters);
     _testAttemptHistoryOffset = body.offset;
     var outcomes = { delivered: 'Email found', not_found: 'Email not found', unknown: 'Still uncertain' };
     body.attempts.forEach(function (attempt) {
@@ -51,15 +67,17 @@ async function loadTestAlertHistory(offset) {
     });
     msg.textContent = body.attempts.length
       ? 'Showing ' + (body.offset + 1) + '–' + (body.offset + body.attempts.length) +
-        ' of ' + body.total + ' archived attempts. Original keys remain permanently protected.'
+        ' of ' + body.total + (filters ? ' matching archived attempts.' : ' archived attempts.') +
+        ' Original keys remain permanently protected.'
       : (body.total ? 'No archived attempts on this page. Use Previous or refresh history.'
-        : 'No archived test-email attempts.');
+        : (filters ? 'No archived test-email attempts match these filters.' : 'No archived test-email attempts.'));
     previous.disabled = body.offset === 0;
     next.disabled = body.offset + body.limit >= body.total;
   } catch (error) {
     msg.textContent = error.message;
   } finally {
     refresh.disabled = false;
+    key.disabled = outcome.disabled = clear.disabled = false;
     _testAttemptHistoryLoading = false;
   }
 }

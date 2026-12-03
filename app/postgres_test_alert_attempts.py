@@ -147,17 +147,28 @@ class PostgresTestAlertAttemptStore:
             "limit": self.limit,
         }
 
-    def history(self, limit: int = 25, offset: int = 0):
+    def history(
+        self, limit: int = 25, offset: int = 0,
+        attempt_key: str | None = None, resolution: str | None = None,
+    ):
         """Read permanent archives from a consistent, read-only snapshot."""
+        where = "state = 'archived'"
+        params = []
+        if attempt_key is not None:
+            where += " AND key = %s"
+            params.append(attempt_key)
+        if resolution is not None:
+            where += " AND result->>'resolution' = %s"
+            params.append(resolution)
         with self._connect() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             total = connection.execute(
-                "SELECT COUNT(*) FROM public.maya_test_alert_attempts WHERE state = 'archived'"
+                f"SELECT COUNT(*) FROM public.maya_test_alert_attempts WHERE {where}", params,
             ).fetchone()[0]
             rows = connection.execute(
-                """SELECT key, result FROM public.maya_test_alert_attempts
-                   WHERE state = 'archived' ORDER BY key LIMIT %s OFFSET %s""",
-                (limit, offset),
+                f"""SELECT key, result FROM public.maya_test_alert_attempts
+                   WHERE {where} ORDER BY key LIMIT %s OFFSET %s""",
+                (*params, limit, offset),
             ).fetchall()
         return {
             "attempts": [{"key": key, **result} for key, result in rows],
