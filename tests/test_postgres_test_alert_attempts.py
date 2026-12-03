@@ -6,12 +6,15 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
+import re
 
 import httpx
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 
 from app import main
 from app.postgres_test_alert_attempts import (
@@ -23,6 +26,13 @@ from scripts.import_test_alert_attempts import import_attempts
 
 SCHEMA = Path(__file__).resolve().parents[1] / "scripts/test_alert_attempts_schema.sql"
 RESULT = {"sent": True, "configured": True, "error": None}
+
+@pytest.fixture(autouse=True)
+def never_deliver(monkeypatch):
+    """No readiness or integration test may use a real email transport."""
+    mailer = Mock(side_effect=AssertionError("Unexpected email delivery"))
+    monkeypatch.setattr(main.notifications, "send_test_alert", mailer)
+    return mailer
 
 
 @pytest.fixture(scope="module")
@@ -58,6 +68,117 @@ def store(postgres_url):
         connection.execute("DROP TABLE IF EXISTS public.maya_test_alert_attempts")
         connection.execute(SCHEMA.read_text())
     return PostgresTestAlertAttemptStore(postgres_url)
+
+
+def test_readiness_preserves_all_claims_and_does_not_send(store, never_deliver):
+    for key in ("pending", "uncertain", "completed", "archived"):
+        store.claim(key)
+    store.mark_uncertain("uncertain")
+    store.finish("completed", RESULT)
+    store.resolve("archived", "unknown")
+    store.ttl = -1
+    before = {key: store.read(key) for key in ("pending", "uncertain", "completed", "archived")}
+    store.check_ready()
+    store.check_ready()
+    assert before == {key: store.read(key) for key in before}
+    never_deliver.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["missing_table", "missing_column", "permissions", "read_only"])
+def test_readiness_detects_unusable_schema_and_permissions(
+    store, postgres_url, failure, monkeypatch,
+):
+    with psycopg.connect(postgres_url) as connection:
+        if failure == "missing_table":
+            connection.execute("DROP TABLE public.maya_test_alert_attempts")
+        elif failure == "missing_column":
+            connection.execute("ALTER TABLE public.maya_test_alert_attempts DROP COLUMN completed_at CASCADE")
+        elif failure == "permissions":
+            connection.execute("DROP ROLE IF EXISTS readiness_reader")
+            connection.execute("CREATE ROLE readiness_reader")
+            connection.execute("GRANT SELECT ON public.maya_test_alert_attempts TO readiness_reader")
+    if failure in ("permissions", "read_only"):
+        monkeypatch.setattr(
+            store, "_connect", lambda: psycopg.connect(
+                postgres_url, options=(
+                    "-c role=readiness_reader" if failure == "permissions"
+                    else "-c default_transaction_read_only=on"
+                ),
+            ),
+        )
+    with pytest.raises(RuntimeError, match="^Shared test-email retry storage is unavailable.$"):
+        store.check_ready()
+
+
+def test_readiness_connection_errors_are_redacted(monkeypatch, caplog):
+    secret_detail = "postgresql://private-user:private-password@private-host/private-db"
+    monkeypatch.setattr(psycopg, "connect", Mock(side_effect=OSError(secret_detail)))
+    store = PostgresTestAlertAttemptStore(secret_detail)
+    with pytest.raises(RuntimeError) as error:
+        store.check_ready()
+    assert secret_detail not in str(error.value)
+    assert secret_detail not in caplog.text
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("ready", [True, False])
+def test_admin_storage_readiness_is_separate_safe_and_authenticated(
+    monkeypatch, tmp_path, backend, ready, never_deliver,
+):
+    monkeypatch.setattr(main, "_ADMIN_TOKEN", "storage-admin-test")
+    path = tmp_path / "local.sqlite3"
+    store = (
+        TestAlertAttemptStore(path) if backend == "sqlite"
+        else PostgresTestAlertAttemptStore("not-used-by-mocked-check")
+    )
+    check = Mock(side_effect=None if ready else RuntimeError("private connection details"))
+    monkeypatch.setattr(store, "check_ready", check)
+    monkeypatch.setattr(main, "_test_alert_store", store)
+    monkeypatch.setattr(main, "_read_feedback_log", lambda **kwargs: [])
+    monkeypatch.setattr(main, "_read_questions_stats", lambda: {
+        "top_sources": [], "questions_7d": 0, "total_questions": 0,
+    })
+    monkeypatch.setattr(main, "_read_kb_health", lambda: {
+        "email_alerts": {"configured": True, "throttled": True},
+    })
+    with closing(TestClient(main.app)) as client:
+        assert client.get("/admin/alerts/test/storage").status_code == 401
+        check.assert_not_called()
+        assert client.get("/health").json() == {"status": "ok"}
+        check.assert_not_called()
+        headers = {"X-Admin-Token": "storage-admin-test"}
+        response = client.get("/admin/alerts/test/storage", headers=headers)
+        assert response.status_code == (200 if ready else 503)
+        assert response.json()["backend"] == backend
+        assert response.json()["ready"] is ready
+        assert response.headers["cache-control"] == "no-store"
+        client.cookies.set(main._ADMIN_COOKIE_NAME, main._new_admin_session())
+        assert client.get("/admin/alerts/test/storage").status_code == response.status_code
+        dashboard = client.get("/admin", headers=headers)
+        assert dashboard.status_code == 200
+        assert "Test-email retry protection" in dashboard.text
+        assert ("Ready" if ready else "Do not start a new test-email attempt") in dashboard.text
+        assert ("SQLite" if backend == "sqlite" else "PostgreSQL") in dashboard.text
+        assert 'id="emailAlertStatus"' in dashboard.text
+        assert "throttled until" in dashboard.text
+        assert "private connection details" not in response.text + dashboard.text
+        # Parse the final Python-rendered JavaScript, not the template source.
+        script, = re.findall(r"<script\b[^>]*>(.*?)</script>", dashboard.text, re.DOTALL)
+        parsed = subprocess.run(["node", "--check"], input=script, text=True, capture_output=True)
+        assert parsed.returncode == 0, parsed.stderr
+    assert not path.exists()  # PostgreSQL never falls back to a local store.
+    never_deliver.assert_not_called()
+
+
+def test_local_readiness_does_not_claim_or_prune(tmp_path):
+    store = TestAlertAttemptStore(tmp_path / "attempts.sqlite3")
+    store.check_ready()
+    assert store.review()["retained"] == 0
+    store.claim("completed")
+    store.finish("completed", RESULT)
+    store.ttl = -1
+    store.check_ready()
+    assert store.read("completed") == ("completed", RESULT)
 
 
 def test_read_only_history_paginates_original_archives(store, monkeypatch):
@@ -248,6 +369,9 @@ def test_missing_schema_and_unreachable_shared_storage_fail_closed(
 ):
     # API must never call the mocked mailer, nor create a SQLite fallback.
     monkeypatch.setenv("ADMIN_CRAWL_TOKEN", "mock-test-token")
+    monkeypatch.setattr(main, "_ADMIN_TOKEN", "storage-admin-test")
+    fallback = tmp_path / "must-not-exist.sqlite3"
+    monkeypatch.setenv("TEST_ALERT_ATTEMPTS_PATH", str(fallback))
     delivery = Mock(return_value=RESULT)
     monkeypatch.setattr(main.notifications, "send_test_alert", delivery)
 
@@ -255,6 +379,15 @@ def test_missing_schema_and_unreachable_shared_storage_fail_closed(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=main.app), base_url="http://test",
         ) as client:
+            readiness = await client.get(
+                "/admin/alerts/test/storage",
+                headers={"X-Admin-Token": "storage-admin-test"},
+            )
+            assert readiness.status_code == 503
+            assert readiness.json()["ready"] is False
+            assert readiness.json()["backend"] == "postgres"
+            assert "Do not start a new test-email attempt" in readiness.json()["message"]
+            assert postgres_url not in readiness.text
             response = await client.post("/admin/alerts/test", headers={
                 "Authorization": "Bearer mock-test-token", "Idempotency-Key": "independent-attempt",
             })
@@ -269,6 +402,7 @@ def test_missing_schema_and_unreachable_shared_storage_fail_closed(
     ))
     asyncio.run(request())
     delivery.assert_not_called()
+    assert not fallback.exists()
 
 
 def test_configuration_is_explicit_and_never_uses_unrelated_database(monkeypatch, tmp_path):

@@ -58,6 +58,15 @@ class TestAlertAttemptStore:
             )
             return True
 
+    def check_ready(self):
+        """Check local schema and write access without creating an email attempt."""
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "SELECT key, state, result, completed_at FROM test_alert_attempts LIMIT 0"
+            )
+            connection.rollback()
+
     def read(self, key: str):
         with closing(self._connect()) as connection:
             row = connection.execute(

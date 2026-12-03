@@ -1148,6 +1148,13 @@ def _render_admin_html(
         )
 
     # ── Email alert status ─────────────────────────────────────────────────
+    retry_storage = kb.get("test_email_storage") or {}
+    retry_storage_ready = retry_storage.get("ready") is True
+    retry_storage_html = (
+        f'<span class="badge {"badge-ok" if retry_storage_ready else "badge-err"}">'
+        f'{"Ready" if retry_storage_ready else "Unavailable"}</span> '
+        f'{_esc(retry_storage.get("message", "Retry storage has not been checked. Reload this page before sending."))}'
+    )
     email_alerts = kb.get("email_alerts") or {}
     email_alerts_json = json.dumps(email_alerts).replace("<", "\\u003c")
     if email_alerts.get("configured"):
@@ -1343,6 +1350,10 @@ def _render_admin_html(
       <div class="kb-label">Email alerts</div>
       <div class="kb-val" style="font-size:0.9rem;">
         <span id="emailAlertStatus">{email_status_html}</span>
+        <div id="testEmailStorageStatus" role="status" style="margin-top:0.55rem;">
+          <strong>Test-email retry protection</strong><br>
+          {retry_storage_html}
+        </div>
         <div style="margin-top:0.55rem;">
           <button id="testAlertBtn" class="test-alert-btn" onclick="triggerTestAlert()">Send test email</button>
           <button id="newTestAlertBtn" class="test-alert-btn" onclick="triggerTestAlert(true)">Start a new attempt</button>
@@ -2402,6 +2413,7 @@ async def admin_dashboard(
     feedback = _read_feedback_log(limit=50)
     stats = _read_questions_stats()
     kb = _read_kb_health()
+    kb["test_email_storage"] = await asyncio.to_thread(_test_email_storage_status)
     provider_pause = _provider_pause_display(_provider_pause_seconds())
     html = _render_admin_html(feedback, stats, kb, provider_pause=provider_pause)
     return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
@@ -2893,6 +2905,47 @@ _TEST_ALERT_UNCERTAIN = (
     "in progress or may have been interrupted. This attempt will not be resent. "
     "Check the recipient's inbox before deliberately starting a new attempt."
 )
+
+def _test_email_storage_status() -> dict:
+    """Safe, non-sending snapshot; never inspect or fall back to another backend."""
+    store = _test_alert_store
+    shared = isinstance(store, PostgresTestAlertAttemptStore)
+    backend = "postgres" if shared else "sqlite"
+    try:
+        store.check_ready()
+    except Exception:
+        return {
+            "backend": backend, "ready": False,
+            "message": (
+                f'{"Shared PostgreSQL" if shared else "Local SQLite"} storage is unavailable. '
+                "Do not start a new test-email attempt. Ask the maintainer to check "
+                "storage access, required schema and permissions, then reload this page. "
+                "Keep existing attempt keys; do not switch storage or delete protection records."
+            ),
+        }
+    return {
+        "backend": backend, "ready": True,
+        "message": (
+            f'{"Shared PostgreSQL" if shared else "Local SQLite"} storage was reachable '
+            "when checked. This does not confirm email delivery or available attempt capacity. "
+            + ("Local protection requires every sender to share the same persistent filesystem. " if not shared else "")
+            + "Reload this page to check again."
+        ),
+    }
+
+
+@app.get("/admin/alerts/test/storage", response_class=JSONResponse)
+async def admin_test_email_storage(
+    x_admin_token: str | None = Header(default=None),
+    session_cookie: str | None = Cookie(default=None, alias=_ADMIN_COOKIE_NAME),
+):
+    """Dashboard-authenticated readiness, separate from email/throttle status."""
+    _check_admin_token(x_admin_token, session_cookie)
+    snapshot = await asyncio.to_thread(_test_email_storage_status)
+    return JSONResponse(
+        snapshot, status_code=200 if snapshot["ready"] else 503,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _deliver_test_alert(store: TestAlertAttemptStore | PostgresTestAlertAttemptStore, key: str):

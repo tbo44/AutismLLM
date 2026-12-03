@@ -38,6 +38,31 @@ class PostgresTestAlertAttemptStore:
             "LOCK TABLE public.maya_test_alert_attempts IN SHARE ROW EXCLUSIVE MODE"
         )
 
+    def check_ready(self):
+        """Probe the required schema and runtime permissions without changing claims."""
+        try:
+            with self._connect() as connection:
+                connection.execute("SET TRANSACTION READ ONLY")
+                connection.execute(
+                    """SELECT key, state, result, completed_at
+                       FROM public.maya_test_alert_attempts LIMIT 0"""
+                )
+                writable = connection.execute(
+                    """SELECT NOT pg_is_in_recovery()
+                              AND current_setting('default_transaction_read_only') = 'off'"""
+                ).fetchone()[0]
+                # Check each permission: a comma list means ANY, not ALL.
+                permissions = connection.execute(
+                    """SELECT bool_and(has_table_privilege(
+                           'public.maya_test_alert_attempts', privilege))
+                       FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE'])
+                           AS required(privilege)"""
+                ).fetchone()[0]
+                if not (writable and permissions):
+                    raise RuntimeError
+        except Exception:
+            raise RuntimeError("Shared test-email retry storage is unavailable.") from None
+
     def claim(self, key: str) -> bool:
         with self._connect() as connection:
             self._lock(connection)
