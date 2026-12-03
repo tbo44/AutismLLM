@@ -124,6 +124,7 @@ app = FastAPI(title="Maya – Autism Hounslow Assistant", version="2.0.0")
 _rag_system = None
 _index_compatibility_error = None
 _startup_complete = False
+_startup_failed = False
 # Keep provider-backed chats serial as before, without blocking the request
 # loop or taking shared worker threads while queued. Loads and reloads use
 # the same worker so they cannot replace RAG components during an answer.
@@ -153,7 +154,9 @@ async def _run_rag_work(func, *args):
 
 
 async def initialize_rag_background():
-    global _rag_system, _startup_complete
+    global _rag_system, _startup_complete, _startup_failed
+    _startup_complete = False
+    _startup_failed = False
     await asyncio.sleep(0.1)
     logger.info("🚀 Maya background initialisation starting...")
     start_time = datetime.now()
@@ -165,6 +168,7 @@ async def initialize_rag_background():
     except Exception as e:
         logger.error(f"❌ Background initialisation failed: {str(e)}", exc_info=True)
         _startup_complete = False
+        _startup_failed = True
 
 
 def _initialize_rag_sync(force_reload=True):
@@ -330,7 +334,10 @@ async def status():
     return {
         "status": "ok",
         "service": "maya-autism-hounslow",
-        "rag_ready": _startup_complete
+        "rag_ready": _startup_complete,
+        # Readiness takes precedence after a successful re-index reload.
+        # Exception details stay in server logs, never in this public response.
+        "rag_status": "ready" if _startup_complete else "failed" if _startup_failed else "loading",
     }
 
 

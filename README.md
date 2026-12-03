@@ -82,7 +82,7 @@ Off-topic questions (checked via the LLM appropriateness filter) get a polite re
 |---|---|---|
 | `/` | GET | Main chat interface |
 | `/health` | GET | Health check (deployment probes) |
-| `/status` | GET | RAG readiness status |
+| `/status` | GET | RAG readiness (`rag_ready`) and startup state (`rag_status`: `loading`, `failed`, or `ready`); no exception details |
 | `/warmup` | GET | Component health check |
 | `/chat` | POST | Answer a question (`{"question": "...", "comprehension_level": "clear\|standard\|complex"}`) |
 | `/feedback` | POST | Submit a feedback report |
