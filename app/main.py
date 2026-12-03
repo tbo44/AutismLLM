@@ -1141,8 +1141,9 @@ def _render_admin_html(
             f'<div class="alert">⚠️ {_esc(alert["message"])} '
             f'<span class="alert-at">({_fmt_uk_time(alert.get("at"))})</span></div>'
         )
+    kb_compat_alert_html = ""
     if kb.get("compatibility_error"):
-        kb_alert_html += (
+        kb_compat_alert_html = (
             f'<div class="alert" role="alert">{_esc(kb["compatibility_error"])}</div>'
         )
 
@@ -1307,7 +1308,8 @@ def _render_admin_html(
 {backup_notification_history_html}
 <section>
   <h2>Knowledge Base</h2>
-  {kb_alert_html}
+  <div id="kbAlert">{kb_alert_html}</div>
+  {kb_compat_alert_html}
   <div class="kb-grid">
     <div class="kb-item">
       <div class="kb-label">Total chunks stored</div>
@@ -1746,6 +1748,17 @@ function _applyStatus(data) {{
 
   var det = document.getElementById('kbDetails');
   det.textContent = _detailText(running, lastResult);
+
+  var alertEl = document.getElementById('kbAlert');
+  if (alertEl && Object.prototype.hasOwnProperty.call(data, 'alert')) {{
+    if (data.alert && data.alert.message) {{
+      alertEl.innerHTML =
+        '<div class="alert">\u26a0\ufe0f ' + _esc(data.alert.message)
+        + ' <span class="alert-at">(' + _esc(_fmtUkTime(data.alert.at)) + ')</span></div>';
+    }} else {{
+      alertEl.innerHTML = '';
+    }}
+  }}
 
   if (data.cache) {{
     document.getElementById('cacheTotal').textContent = String(data.cache.total_entries || 0);

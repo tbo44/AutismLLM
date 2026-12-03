@@ -15,6 +15,7 @@ import uvicorn
 from playwright.sync_api import expect, sync_playwright
 
 import app.main as main
+from app.test_alert_attempts import TestAlertAttemptStore
 import rag.crawler as crawler
 from rag.sources import Source, SourceAuthority
 from rag.structured_importer import StructuredKnowledgeImporter
@@ -33,7 +34,9 @@ def targeted_server(tmp_path, monkeypatch):
         "running": False, "last_run": None, "last_result": None, "alert": None,
     })
     monkeypatch.setattr(main, "_crawl_task", None)
-    monkeypatch.setattr(main, "_test_alert_requests", {})
+    monkeypatch.setattr(
+        main, "_test_alert_store", TestAlertAttemptStore(tmp_path / "attempts.sqlite3"),
+    )
     monkeypatch.setattr(main, "_startup_complete", True)
     monkeypatch.setattr(main.notifications, "reset_throttle", lambda: None)
     monkeypatch.setattr(main.notifications, "notify_reindex_failure_async", lambda *args: None)
@@ -1072,5 +1075,173 @@ def test_dashboard_targeted_crawl_retries_rejected_token(targeted_server, saved_
             assert {chunk["metadata"]["url"] for chunk in indexed} == {server.due, server.fresh}
             assert crawler.CrawlCache().expiry_summary()["expiring_entries"] == 0
             assert navigations == []  # Both attempts completed in the original dashboard document.
+        finally:
+            browser.close()
+
+
+@pytest.mark.browser
+def test_dashboard_targeted_crawl_recovers_after_failed_page_refresh(targeted_server, tmp_path):
+    server = targeted_server
+    server.fail_refresh.set()
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            headless=True, executable_path=shutil.which("chromium"),
+        )
+        try:
+            page = browser.new_page()
+            page_errors = []
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.goto(server.url + "/admin")
+            page.get_by_label("Admin password").fill(server.token)
+            page.get_by_role("button", name="Sign in").click()
+            page.wait_for_url(server.url + "/admin")
+            expect(page.locator("#cacheExpiring")).to_have_text("1")
+            button = page.get_by_role("button", name="Re-crawl expiring pages")
+            expect(button).to_be_enabled()
+
+            prompts = []
+
+            def accept_token(dialog):
+                assert dialog.type == "prompt"
+                prompts.append(dialog.message)
+                dialog.accept(server.token)
+
+            page.on("dialog", accept_token)
+
+            # First targeted run: source returns 503 and refresh fails.
+            with page.expect_response(
+                lambda r: r.url.endswith("/admin/crawl/expiring") and r.request.method == "POST"
+            ) as first_run:
+                button.click()
+            assert first_run.value.status == 200
+            assert first_run.value.json()["count"] == 1
+            expect(button).to_be_disabled()
+            expect(page.locator("#reindexMsg")).to_have_text("Re-crawling 1 expiring cached page(s).")
+            expect(page.locator("#kbStatusBadge")).to_contain_text("Re-indexing now")
+            assert server.requested == [server.due]
+
+            server.release.set()
+            expect(page.locator("#reindexMsg")).to_contain_text(
+                "Page refresh incomplete:", timeout=15000,
+            )
+            expect(page.locator("#kbStatusBadge")).to_contain_text("Refresh incomplete")
+            expect(page.locator("#kbDetails")).to_contain_text(server.due)
+            expect(page.locator("#kbDetails")).to_contain_text("Index rebuilt")
+            expect(page.locator("#kbAlert .alert")).to_have_count(1)
+            expect(page.locator("#kbAlert .alert")).to_contain_text("Page refresh incomplete")
+            expect(page.locator("#kbAlert .alert")).to_contain_text(server.due)
+            expect(page.locator("#cacheExpiring")).to_have_text("1")
+            expect(button).to_be_enabled()  # Still stale; operator can retry.
+            expect(page.locator("#reindexBtn")).to_be_enabled()
+            expect(page.locator("#historyTbody tr")).to_have_count(1)
+            expect(page.locator("#historyTbody tr").first).to_contain_text("FAILURE")
+            expect(page.locator("#historyTbody tr").first).to_contain_text("manual-expiring-crawl")
+
+            failed_result = main._crawl_status["last_result"]
+            assert failed_result["success"] is False
+            assert failed_result["index_success"] is True
+            assert failed_result["failed_refresh_urls"] == [server.due]
+            assert failed_result["failed_refresh_count"] == 1
+            assert main._crawl_status["alert"] is not None
+            assert main._crawl_status["alert"]["source"] == "manual-expiring-crawl"
+            assert server.due in main._crawl_status["alert"]["message"]
+
+            stale_cache = crawler.CrawlCache()
+            assert stale_cache._data[server.due]["chunks"][0]["text"] == "Cached page"
+            assert stale_cache.get(server.due) is None  # Failed refresh did not renew cache age.
+            assert stale_cache.expiry_summary()["expiring_entries"] == 1
+            stale_cached_at = datetime.fromisoformat(stale_cache._data[server.due]["cached_at"])
+            assert server.store.add_documents.call_count == 1
+            first_indexed = server.store.add_documents.call_args_list[0].args[0]
+            assert {chunk["metadata"]["url"] for chunk in first_indexed} == {server.due, server.fresh}
+            assert next(c for c in first_indexed if c["metadata"]["url"] == server.due)["text"] == "Cached page"
+
+            # Retry with the source now healthy; reuses the already-accepted token.
+            server.fail_refresh.clear()
+            server.release.clear()
+            with page.expect_response(
+                lambda r: r.url.endswith("/admin/crawl/expiring") and r.request.method == "POST"
+            ) as retry_run:
+                button.click()
+            assert retry_run.value.status == 200
+            assert retry_run.value.json()["count"] == 1
+            assert len(prompts) == 1  # No token rejection or second prompt.
+            expect(button).to_be_disabled()
+            expect(page.locator("#reindexMsg")).to_have_text("Re-crawling 1 expiring cached page(s).")
+            expect(page.locator("#kbStatusBadge")).to_contain_text("Re-indexing now")
+            assert server.requested == [server.due, server.due]
+            assert server.fresh not in server.requested
+
+            server.release.set()
+            expect(page.locator("#reindexMsg")).to_have_text(
+                "Re-index finished successfully.", timeout=15000,
+            )
+            expect(page.locator("#kbStatusBadge")).to_contain_text("Success")
+            expect(page.locator("#kbAlert .alert")).to_have_count(0)  # Standing alert cleared live.
+            expect(page.locator("#kbDetails")).not_to_contain_text(server.due)
+            expect(page.locator("#cacheExpiring")).to_have_text("0")
+            expect(button).to_be_disabled()  # Nothing remains due for refresh.
+            expect(page.locator("#reindexBtn")).to_be_enabled()
+            expect(page.locator("#historyTbody tr")).to_have_count(2)
+            expect(page.locator("#historyTbody tr").nth(0)).to_contain_text("SUCCESS")
+            expect(page.locator("#historyTbody tr").nth(0)).to_contain_text("manual-expiring-crawl")
+            expect(page.locator("#historyTbody tr").nth(1)).to_contain_text("FAILURE")
+            expect(page.locator("#historyTbody tr").nth(1)).to_contain_text("manual-expiring-crawl")
+
+            assert main._crawl_status["running"] is False
+            assert main._crawl_status["alert"] is None
+            recovered_result = main._crawl_status["last_result"]
+            assert recovered_result["success"] is True
+            assert recovered_result["index_success"] is True
+            assert recovered_result["failed_refresh_urls"] == []
+            assert recovered_result["failed_refresh_count"] == 0
+            assert "error" not in recovered_result
+
+            status_resp = httpx.get(
+                server.url + "/admin/crawl/status",
+                headers={"Authorization": "Bearer " + server.token},
+            )
+            assert status_resp.status_code == 200
+            status_body = status_resp.json()
+            assert status_body["alert"] is None
+            assert status_body["last_result"]["failed_refresh_urls"] == []
+            assert status_body["last_result"]["failed_refresh_count"] == 0
+
+            refreshed_cache = crawler.CrawlCache()
+            refreshed_entry = refreshed_cache.get(server.due)
+            assert refreshed_entry is not None  # Cache age was renewed.
+            refreshed_cached_at = datetime.fromisoformat(refreshed_cache._data[server.due]["cached_at"])
+            assert refreshed_cached_at > stale_cached_at
+            assert refreshed_cache.expiry_summary()["expiring_entries"] == 0
+            assert any(
+                "Families can ask their local authority" in chunk["text"]
+                for chunk in refreshed_entry["chunks"]
+            )
+
+            assert server.store.add_documents.call_count == 2
+            second_indexed = server.store.add_documents.call_args_list[1].args[0]
+            assert {chunk["metadata"]["url"] for chunk in second_indexed} == {server.due, server.fresh}
+            due_chunks = [c["text"] for c in second_indexed if c["metadata"]["url"] == server.due]
+            assert any("Families can ask their local authority" in text for text in due_chunks)
+            assert "Cached page" not in due_chunks
+
+            log_lines = [
+                line for line in (tmp_path / "logs/reindex.log").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            assert len(log_lines) == 2
+            assert "[manual-expiring-crawl] FAILURE" in log_lines[0]
+            assert "[manual-expiring-crawl] SUCCESS" in log_lines[1]
+
+            # Reload confirms server-side state also reflects cleared alert and history.
+            page.reload()
+            expect(page.locator("#kbAlert .alert")).to_have_count(0)
+            expect(page.locator("#kbStatusBadge")).to_contain_text("Success")
+            expect(page.locator("#cacheExpiring")).to_have_text("0")
+            expect(button).to_be_disabled()
+            expect(page.locator("#historyTbody tr")).to_have_count(2)
+            expect(page.locator("#historyTbody tr").nth(0)).to_contain_text("SUCCESS")
+            expect(page.locator("#historyTbody tr").nth(1)).to_contain_text("FAILURE")
+            assert page_errors == []
         finally:
             browser.close()
