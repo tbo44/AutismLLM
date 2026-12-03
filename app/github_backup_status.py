@@ -1,4 +1,4 @@
-"""Local, credential-free backup receipts. Reading never contacts GitHub."""
+"""Credential-free backup receipts. Reading never contacts GitHub."""
 import fcntl
 import json
 import os
@@ -231,6 +231,11 @@ def read_record(path=STATUS_PATH):
     """Validate and project an allowlist; never display arbitrary stored text."""
     with Path(path).open() as handle:
         raw = json.loads(handle.read(8193))
+    return validate_record(raw)
+
+
+def validate_record(raw):
+    """Project the same safe fields from either receipt transport."""
     if raw["version"] != 1 or raw["outcome"] not in ("success", "failure"):
         raise ValueError("Invalid receipt")
     record = {"version": 1, "outcome": raw["outcome"], "last_success": None, "last_failure": None}
@@ -317,10 +322,12 @@ def render_status(path=STATUS_PATH, now=None):
         "viewing it never pushes, changes the workspace, or renews authorization.</p>"
     )
     try:
-        record = read_record(path)
+        from app.shared_backup_receipt import read_dashboard_record
+        record, source = read_dashboard_record(path)
+        intro += f"<p>{source}</p>"
     except FileNotFoundError:
         return intro + "<p><strong>Unknown — no backup receipt yet.</strong> No verified backup is recorded here.</p></section>"
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return intro + "<p><strong>Status unavailable.</strong> The receipt cannot be read safely. Ask a maintainer to check status storage.</p></section>"
     now = now or datetime.now(timezone.utc)
     success = record["last_success"]

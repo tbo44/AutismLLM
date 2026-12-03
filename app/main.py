@@ -2433,7 +2433,11 @@ async def admin_dashboard(
     kb = _read_kb_health()
     kb["test_email_storage"] = await asyncio.to_thread(_test_email_storage_status)
     provider_pause = _provider_pause_display(_provider_pause_seconds())
-    html = _render_admin_html(feedback, stats, kb, provider_pause=provider_pause)
+    # Receipt reads may use a separately hosted store; never block the event
+    # loop (and unrelated chat/pause requests) while waiting for that store.
+    html = await asyncio.to_thread(
+        _render_admin_html, feedback, stats, kb, provider_pause=provider_pause,
+    )
     return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
 
 

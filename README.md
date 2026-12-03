@@ -4,6 +4,14 @@ Maya is a free web-based information assistant for autistic people and carers in
 
 This README is the developer playbook: full specification, setup, operations, and contribution guide.
 
+## Separately hosted backup status
+
+Staff dashboards on different disks can opt into a dedicated PostgreSQL backup
+receipt store with separate workspace-writer and dashboard-reader credentials.
+See [Shared workspace backup receipts](docs/shared-backup-receipts.md) for explicit
+provisioning, workspace binding, freshness rules, and safe configuration. Nothing
+is enabled automatically, and no application data or backup email claims move.
+
 ---
 
 ## Contents
