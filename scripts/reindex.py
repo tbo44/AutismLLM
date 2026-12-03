@@ -13,6 +13,11 @@ Clears the existing ChromaDB collection and repopulates it from:
 
 Run this whenever the seed data is updated, or with --crawl to also pull fresh
 web content.
+
+Exit codes:
+  0 — index rebuilt (and, with --crawl, all page refreshes succeeded)
+  1 — fatal error (index not rebuilt)
+  2 — index rebuilt, but one or more crawled pages failed to refresh
 """
 
 import sys
@@ -25,6 +30,8 @@ from collections import defaultdict
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+EXIT_INCOMPLETE_REFRESH = 2
 
 logging.basicConfig(
     level=logging.INFO,
@@ -99,6 +106,7 @@ def main():
     # 1b. (optional) Crawl live UK web sources before importing seed data
     # ------------------------------------------------------------------ #
     crawled_chunks = []
+    refresh_report = {"failed_urls": []}
     if args.crawl:
         from rag.crawler import crawl_and_chunk_all, save_crawled_chunks
 
@@ -109,15 +117,40 @@ def main():
         else:
             logger.info("Crawling trusted UK web sources (full re-crawl, cache disabled)...")
         try:
-            crawled_chunks = asyncio.run(crawl_and_chunk_all(use_cache=use_cache, max_age_days=max_age_days))
+            crawled_chunks = asyncio.run(
+                crawl_and_chunk_all(
+                    use_cache=use_cache,
+                    max_age_days=max_age_days,
+                    refresh_report=refresh_report,
+                )
+            )
             logger.info(f"Crawled {len(crawled_chunks)} chunks from live sources.")
             if crawled_chunks:
                 saved_path = save_crawled_chunks(crawled_chunks)
                 if saved_path:
                     logger.info(f"Raw crawl output saved to {saved_path}")
         except Exception as e:
-            logger.warning(f"Web crawl failed: {e} — continuing with seed data only.")
-            crawled_chunks = []
+            refresh_report["error"] = str(e)
+            if use_cache:
+                from rag.crawler import CrawlCache
+
+                cached = CrawlCache(max_age_days=max_age_days)
+                crawled_chunks = [
+                    chunk
+                    for entry in cached._data.values()
+                    for chunk in entry.get("chunks", [])
+                ]
+                refresh_report["failed_urls"] = sorted(cached._data.keys())
+                if crawled_chunks:
+                    logger.warning(
+                        f"Web crawl failed: {e} — continuing with seed data and "
+                        f"{len(crawled_chunks)} retained cached chunk(s)."
+                    )
+                else:
+                    logger.warning(f"Web crawl failed: {e} — continuing with seed data only.")
+            else:
+                logger.warning(f"Web crawl failed: {e} — continuing with seed data only.")
+                crawled_chunks = []
 
     # ------------------------------------------------------------------ #
     # 2. Load structured seed data
@@ -196,6 +229,9 @@ def main():
     # ------------------------------------------------------------------ #
     stats = vector_store.get_collection_stats()
     total = stats.get("total_chunks", len(all_chunks))
+    failed_urls = sorted(set(refresh_report.get("failed_urls") or []))
+    crawl_error = refresh_report.get("error")
+    refresh_incomplete = bool(failed_urls or crawl_error)
 
     print("\n" + "=" * 50)
     print(f"  Re-index complete — {total} chunks stored")
@@ -205,6 +241,22 @@ def main():
         print(f"  {cat:<40} {count:>4}")
     print(f"\n  {'TOTAL':<40} {sum(category_counts.values()):>4}")
     print()
+
+    if refresh_incomplete:
+        print("Crawl refresh incomplete (index rebuild succeeded; usable cached content retained):")
+        if crawl_error:
+            print(f"  Crawl error: {crawl_error}")
+        print(f"  Failed pages: {len(failed_urls)}")
+        for url in failed_urls:
+            print(f"    - {url}")
+        print()
+        logger.warning(
+            "Index rebuilt with %d chunk(s), but page refresh failed for %d page(s): %s",
+            total,
+            len(failed_urls),
+            ", ".join(failed_urls) if failed_urls else crawl_error,
+        )
+        sys.exit(EXIT_INCOMPLETE_REFRESH)
 
 
 if __name__ == "__main__":

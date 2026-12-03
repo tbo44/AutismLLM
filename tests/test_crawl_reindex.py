@@ -340,10 +340,11 @@ class TestReindexWithCrawl:
             "The duplicate crawled chunk must be deduped; seed entry should appear exactly once."
         )
 
-    def test_crawl_failure_falls_back_to_seed_only(self, tmp_path):
-        """If crawl_and_chunk_all raises, reindex should continue with seed data only."""
+    def test_crawl_failure_falls_back_to_seed_only(self, tmp_path, monkeypatch, capsys):
+        """If crawl_and_chunk_all raises with no cache, reindex still rebuilds seed data and exits incomplete."""
         import scripts.reindex as reindex_mod
 
+        monkeypatch.chdir(tmp_path)
         seed_chunks = [
             {"text": "seed text", "metadata": {"url": "https://example.com/seed", "category": "seed"}}
         ]
@@ -364,12 +365,179 @@ class TestReindexWithCrawl:
             patch("sys.argv", ["reindex.py", "--seed-file", str(seed_file), "--crawl"]),
             patch("pathlib.Path.glob", return_value=iter([])),
         ):
-            reindex_mod.main()  # must not raise
+            with pytest.raises(SystemExit) as exc_info:
+                reindex_mod.main()
 
+        assert exc_info.value.code == reindex_mod.EXIT_INCOMPLETE_REFRESH
         mock_store.add_documents.assert_called_once()
         submitted = mock_store.add_documents.call_args[0][0]
         assert len(submitted) == 1
         assert submitted[0]["metadata"]["url"] == "https://example.com/seed"
+
+        out = capsys.readouterr().out
+        assert "Re-index complete — 1 chunks stored" in out
+        assert "Crawl refresh incomplete" in out
+        assert "Network down" in out
+
+    def test_crawl_exception_retains_cached_content_and_exits_incomplete(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """If crawl_and_chunk_all raises while cached pages exist, keep cached chunks and exit incomplete."""
+        import scripts.reindex as reindex_mod
+
+        monkeypatch.chdir(tmp_path)
+        stale_url = "https://example.com/cached-page"
+        cached_chunk = _make_chunk(stale_url, chunk_index=0)
+        cache = CrawlCache(raw_dir=str(tmp_path / "data" / "raw"))
+        cache.update(stale_url, etag=None, last_modified=None, content_hash="h1", chunks=[cached_chunk])
+
+        seed_chunks = [
+            {"text": "seed text", "metadata": {"url": "https://example.com/seed", "category": "seed"}}
+        ]
+        seed_file = tmp_path / "seed.jsonl"
+        seed_file.write_text("{}\n", encoding="utf-8")
+
+        mock_store = MagicMock()
+        mock_store.get_collection_stats.return_value = {"total_chunks": 2}
+
+        mock_importer_instance = MagicMock()
+        mock_importer_instance.import_file.side_effect = [seed_chunks] + [[]] * 20
+        mock_importer_cls = MagicMock(return_value=mock_importer_instance)
+
+        with (
+            patch("rag.crawler.crawl_and_chunk_all", new=AsyncMock(side_effect=RuntimeError("DNS failure"))),
+            patch("rag.vector_store.UKAutismVectorStore", return_value=mock_store),
+            patch("rag.structured_importer.StructuredKnowledgeImporter", mock_importer_cls),
+            patch("sys.argv", ["reindex.py", "--seed-file", str(seed_file), "--crawl"]),
+            patch("pathlib.Path.glob", return_value=iter([])),
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                reindex_mod.main()
+
+        assert exc_info.value.code == reindex_mod.EXIT_INCOMPLETE_REFRESH
+        mock_store.add_documents.assert_called_once()
+        submitted = mock_store.add_documents.call_args[0][0]
+        urls = [c.get("metadata", {}).get("url") for c in submitted]
+        assert "https://example.com/seed" in urls
+        assert stale_url in urls
+
+        out = capsys.readouterr().out
+        assert "Re-index complete — 2 chunks stored" in out
+        assert "Crawl refresh incomplete" in out
+        assert "Failed pages: 1" in out
+        assert stale_url in out
+        assert "DNS failure" in out
+
+    def test_failed_page_refresh_reports_failures_preserves_cache_and_exits_incomplete(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """A failed fetch during --crawl retains expired cached content, rebuilds index, reports URL/count, and exits non-zero."""
+        import scripts.reindex as reindex_mod
+        from rag.sources import Source
+
+        monkeypatch.chdir(tmp_path)
+        stale_url = "https://example.com/stale-page"
+        fresh_url = "https://example.com/fresh-page"
+        stale_chunk = _make_chunk(stale_url, chunk_index=0)
+        expired_ts = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+
+        raw_dir = tmp_path / "data" / "raw"
+        cache = CrawlCache(raw_dir=str(raw_dir))
+        cache._data[stale_url] = {
+            "etag": None,
+            "last_modified": None,
+            "content_hash": "oldhash",
+            "cached_at": expired_ts,
+            "chunks": [stale_chunk],
+        }
+        cache._save()
+
+        source = Source(
+            name="Test Source",
+            base_url="https://example.com",
+            authority=SourceAuthority.NHS,
+            crawl_paths=["/stale-page", "/fresh-page"],
+            description="Test",
+            location_specific=False,
+        )
+        fresh_doc = CrawledDocument(
+            url=fresh_url,
+            title="Fresh Page",
+            content="Fresh guidance content " * 20,
+            source_name="Test Source",
+            authority=SourceAuthority.NHS,
+            crawled_at=datetime.now(timezone.utc),
+            word_count=60,
+            section_headers=[],
+            metadata={"location_specific": False, "content_hash": "freshhash"},
+        )
+
+        async def fake_crawl_url(self, url, src, force_refresh=False):
+            if url == stale_url:
+                return None, False
+            return fresh_doc, False
+
+        seed_chunks = [
+            {"text": "seed text", "metadata": {"url": "https://example.com/seed", "category": "seed"}}
+        ]
+        seed_file = tmp_path / "seed.jsonl"
+        seed_file.write_text("{}\n", encoding="utf-8")
+
+        mock_store = MagicMock()
+        mock_store.get_collection_stats.return_value = {"total_chunks": 3}
+
+        mock_importer_instance = MagicMock()
+        mock_importer_instance.import_file.side_effect = [seed_chunks] + [[]] * 20
+        mock_importer_cls = MagicMock(return_value=mock_importer_instance)
+
+        with (
+            patch("rag.crawler.UK_SOURCES", [source]),
+            patch.object(UKAutismCrawler, "crawl_url", new=fake_crawl_url),
+            patch("rag.vector_store.UKAutismVectorStore", return_value=mock_store),
+            patch("rag.structured_importer.StructuredKnowledgeImporter", mock_importer_cls),
+            patch("sys.argv", ["reindex.py", "--seed-file", str(seed_file), "--crawl"]),
+            patch("pathlib.Path.glob", return_value=iter([])),
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                reindex_mod.main()
+
+        assert exc_info.value.code == reindex_mod.EXIT_INCOMPLETE_REFRESH
+
+        mock_store.add_documents.assert_called_once()
+        submitted = mock_store.add_documents.call_args[0][0]
+        urls = [c.get("metadata", {}).get("url") for c in submitted]
+        assert "https://example.com/seed" in urls
+        assert fresh_url in urls
+        assert stale_url in urls
+
+        out = capsys.readouterr().out
+        assert "Re-index complete — 3 chunks stored" in out
+        assert "Crawl refresh incomplete" in out
+        assert "Failed pages: 1" in out
+        assert stale_url in out
+        assert f"- {fresh_url}" not in out
+
+        # Stale cache entry timestamp must remain expired (not renewed on failed refresh).
+        reloaded_cache = CrawlCache(raw_dir=str(raw_dir))
+        assert reloaded_cache._data[stale_url]["cached_at"] == expired_ts
+
+    def test_successful_crawl_reports_counts_and_exits_zero(self, tmp_path, capsys):
+        """A crawl with no failed URLs keeps successful count reporting and returns normally."""
+        seed_chunks = [
+            {"text": "seed text", "metadata": {"url": "https://example.com/seed", "category": "seed"}}
+        ]
+        crawled_chunks = [
+            _make_chunk("https://example.com/crawled-ok", chunk_index=0),
+            _make_chunk("https://example.com/crawled-ok", chunk_index=1),
+        ]
+
+        self._run_reindex_main(tmp_path, crawled_chunks, seed_chunks)
+
+        out = capsys.readouterr().out
+        assert "Re-index complete — 3 chunks stored" in out
+        assert "web_crawl" in out
+        assert "Crawl refresh incomplete" not in out
+        assert "Failed pages:" not in out
 
 
 # ── CrawlCache unit tests ──────────────────────────────────────────────────────
