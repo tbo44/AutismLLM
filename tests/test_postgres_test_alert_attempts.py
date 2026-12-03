@@ -364,6 +364,151 @@ def test_only_completed_results_expire_using_database_clock(store):
         assert not store.claim(key)
 
 
+def test_large_archive_review_and_claim_use_filtered_indexes(
+    store, postgres_url, monkeypatch, never_deliver,
+):
+    """A large permanent archive never becomes a Python list or a claim scan."""
+    archives = 100_000
+    with psycopg.connect(postgres_url) as connection:
+        connection.execute(
+            """INSERT INTO public.maya_test_alert_attempts (key, state, result, completed_at)
+               SELECT 'archive-' || lpad(i::text, 6, '0'), 'archived',
+                      jsonb_build_object('resolution', 'unknown', 'inbox_checked', true,
+                                         'resolved_at', 1, 'padding', repeat('x', 512)), 0
+               FROM generate_series(1, %s) AS i""",
+            (archives,),
+        )
+        connection.execute(
+            """INSERT INTO public.maya_test_alert_attempts (key, state, result, completed_at)
+               SELECT 'expired-' || i::text, 'completed', %s, 0
+               FROM generate_series(1, 250) AS i""",
+            (psycopg.types.json.Jsonb(RESULT),),
+        )
+        connection.execute(
+            """INSERT INTO public.maya_test_alert_attempts (key, state, result, completed_at)
+               VALUES ('recent-result', 'completed', %s,
+                       EXTRACT(EPOCH FROM clock_timestamp())),
+                      ('pending-review', 'pending', NULL, NULL),
+                      ('uncertain-review', 'uncertain', NULL, NULL)""",
+            (psycopg.types.json.Jsonb(RESULT),),
+        )
+    # Permit index-only scans and give the planner realistic archive statistics.
+    with psycopg.connect(postgres_url, autocommit=True) as connection:
+        connection.execute("VACUUM ANALYZE public.maya_test_alert_attempts")
+
+    queries = []
+    connect = store._connect
+
+    class NoBulkFetch:
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def fetchone(self):
+            return self.cursor.fetchone()
+
+        def fetchall(self):
+            pytest.fail("Operational review/claim must not fetch every archive into Python")
+
+    class TracedConnection:
+        def __init__(self):
+            self.connection = connect()
+
+        def __enter__(self):
+            self.connection.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.connection.__exit__(*args)
+
+        def execute(self, query, params=None):
+            queries.append((query, params))
+            return NoBulkFetch(self.connection.execute(query, params))
+
+    monkeypatch.setattr(store, "_connect", TracedConnection)
+    assert store.review() == {
+        "attempts": [
+            {"key": "pending-review", "state": "pending"},
+            {"key": "uncertain-review", "state": "uncertain"},
+        ],
+        "retained": 253, "archived": archives, "limit": store.limit,
+    }
+    review_query = queries[-1]
+    store.limit = 4
+    assert store.claim("new-attempt")
+    claim_queries = queries[:]
+    assert store.read("recent-result") == ("completed", RESULT)
+    assert store.read("archive-000001")[0] == "archived"
+    assert not store.claim("archive-000001")
+    with pytest.raises(AttemptCapacityError):
+        store.claim("over-capacity")
+    assert store.review()["archived"] == archives
+    with psycopg.connect(postgres_url) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM public.maya_test_alert_attempts WHERE key LIKE 'expired-%%'"
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM public.maya_test_alert_attempts WHERE state = 'archived'"
+        ).fetchone()[0] == archives
+
+        def index_names(query):
+            sql, params = query
+            plan = connection.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchone()[0]
+
+            def collect(node):
+                if isinstance(node, dict):
+                    yield node
+                    for value in node.values():
+                        yield from collect(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        yield from collect(value)
+
+            return {node.get("Index Name") for node in collect(plan)}
+
+        delete_query = next(q for q in claim_queries if q[0].lstrip().startswith("DELETE"))
+        count_query = next(q for q in claim_queries if "AS retained" in q[0])
+        assert "maya_test_alert_completed_idx" in index_names(delete_query)
+        assert "maya_test_alert_retained_idx" in index_names(count_query)
+        review_indexes = index_names(review_query)
+        assert "maya_test_alert_unresolved_idx" in review_indexes
+        assert "maya_test_alert_retained_idx" in review_indexes
+    never_deliver.assert_not_called()
+
+
+def test_concurrent_capacity_with_large_permanent_archive(store, postgres_url, tmp_path):
+    with psycopg.connect(postgres_url) as connection:
+        connection.execute(
+            """INSERT INTO public.maya_test_alert_attempts (key, state, result)
+               SELECT 'protected-' || i::text, 'archived', '{"resolution":"unknown"}'::jsonb
+               FROM generate_series(1, 100000) AS i"""
+        )
+        connection.execute("ANALYZE public.maya_test_alert_attempts")
+    messages = run_workers(
+        postgres_url, tmp_path, ["send", "send"],
+        keys=["capacity-large-one", "capacity-large-two"], limit=1,
+    )
+    assert messages.count("delivery") == 1
+    assert sorted(message[0] for message in messages if isinstance(message, tuple)) == [200, 503]
+    assert store.review()["archived"] == 100_000
+    assert store.review()["retained"] == 1
+
+
+def test_existing_database_index_upgrade_preserves_claims(store, postgres_url):
+    assert store.claim("protected-upgrade")
+    original = store.resolve("protected-upgrade", "unknown")
+    script = SCHEMA.with_name("test_alert_attempts_indexes.sql").read_text()
+    statements = [statement.strip() for statement in script.split(";") if statement.strip()]
+    with psycopg.connect(postgres_url, autocommit=True) as connection:
+        for name in ("retained", "unresolved", "completed", "archived"):
+            connection.execute(f"DROP INDEX public.maya_test_alert_{name}_idx")
+        # Concurrent upgrade must run outside an implicit multi-statement transaction.
+        for _ in range(2):
+            for statement in statements:
+                connection.execute(statement)
+    assert store.read("protected-upgrade") == ("archived", original)
+    assert not store.claim("protected-upgrade")
+
+
 def test_missing_schema_and_unreachable_shared_storage_fail_closed(
     store, postgres_url, tmp_path, monkeypatch,
 ):

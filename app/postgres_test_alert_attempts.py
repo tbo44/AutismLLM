@@ -69,7 +69,9 @@ class PostgresTestAlertAttemptStore:
             connection.execute(
                 """DELETE FROM public.maya_test_alert_attempts
                    WHERE state = 'completed'
-                   AND completed_at <= EXTRACT(EPOCH FROM clock_timestamp()) - %s""",
+                   AND completed_at <= (
+                       SELECT EXTRACT(EPOCH FROM clock_timestamp()) - %s
+                   )""",
                 (self.ttl,),
             )
             if connection.execute(
@@ -77,7 +79,11 @@ class PostgresTestAlertAttemptStore:
             ).fetchone():
                 return False
             count = connection.execute(
-                "SELECT COUNT(*) FROM public.maya_test_alert_attempts WHERE state != 'archived'"
+                """SELECT COUNT(*) FROM (
+                       SELECT 1 FROM public.maya_test_alert_attempts
+                       WHERE state != 'archived' LIMIT %s
+                   ) AS retained""",
+                (max(0, self.limit),),
             ).fetchone()[0]
             if count >= self.limit:
                 raise AttemptCapacityError
@@ -119,17 +125,25 @@ class PostgresTestAlertAttemptStore:
 
     def review(self):
         with self._connect() as connection:
-            # One statement gives the list and counts from the same snapshot.
-            rows = connection.execute(
-                "SELECT key, state FROM public.maya_test_alert_attempts ORDER BY key"
-            ).fetchall()
+            connection.execute("SET TRANSACTION READ ONLY")
+            # All three subqueries share one statement snapshot. Only unresolved
+            # records cross the wire; permanent archives stay in PostgreSQL.
+            attempts, retained, archived = connection.execute(
+                """SELECT
+                       (SELECT COALESCE(jsonb_agg(
+                           jsonb_build_object('key', key, 'state', state) ORDER BY key
+                       ), '[]'::jsonb)
+                        FROM public.maya_test_alert_attempts
+                        WHERE state IN ('pending', 'uncertain')),
+                       (SELECT COUNT(*) FROM public.maya_test_alert_attempts
+                        WHERE state != 'archived'),
+                       (SELECT COUNT(*) FROM public.maya_test_alert_attempts
+                        WHERE state = 'archived')"""
+            ).fetchone()
         return {
-            "attempts": [
-                {"key": key, "state": state}
-                for key, state in rows if state in ("pending", "uncertain")
-            ],
-            "retained": sum(state != "archived" for _, state in rows),
-            "archived": sum(state == "archived" for _, state in rows),
+            "attempts": attempts,
+            "retained": retained,
+            "archived": archived,
             "limit": self.limit,
         }
 

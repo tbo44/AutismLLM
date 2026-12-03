@@ -35,3 +35,14 @@ protection. Expiring an archived key would turn a delayed retry into another sen
 **How to apply:** Keep permanent protection records outside the active-attempt
 limit, including when moving coordination to a shared backend. Warn staff that
 archiving is neither cancellation nor a resend.
+
+Evaluate a database-clock expiry cutoff once per statement when using an index
+to prune completed results.
+
+**Why:** PostgreSQL's `clock_timestamp()` is volatile; a direct per-row comparison
+can prevent the intended index range condition. A standalone scalar subquery
+retains the database clock as the authority while producing a reusable cutoff.
+
+**How to apply:** Keep completed-result expiry separate from permanent archive
+protection, and check actual query plans against archive-heavy synthetic data
+when changing expiry or capacity queries.
