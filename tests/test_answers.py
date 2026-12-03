@@ -135,6 +135,59 @@ def _assert_uk_crisis_guidance(data):
     assert data["disclaimer"]
 
 
+@pytest.mark.parametrize("readiness", ["ready", "loading", "failed"])
+@pytest.mark.parametrize("message", [
+    "I can't cope anymore and want to hurt myself",
+    "I've been feeling suicidal lately",
+    "Tell me which medication to take. I cannot keep myself safe tonight.",
+])
+def test_crisis_wording_never_reaches_question_logs(
+    chat_stub, monkeypatch, readiness, message,
+):
+    from app import main
+
+    # Replace both the helper and the file logger: neither should receive
+    # crisis text, even after the response's background tasks have finished.
+    question_log = Mock()
+    file_log = Mock()
+    operational_log = Mock()
+    load_rag = Mock(side_effect=AssertionError("Crisis help must not load RAG"))
+    monkeypatch.setattr(main, "_log_question", question_log)
+    monkeypatch.setattr(main._questions_logger, "info", file_log)
+    monkeypatch.setattr(main.logger, "info", operational_log)
+    monkeypatch.setattr(main, "_load_rag_system", load_rag)
+    monkeypatch.setattr(main, "_startup_complete", readiness == "ready")
+    monkeypatch.setattr(main, "_startup_failed", readiness == "failed")
+    if readiness != "ready":
+        monkeypatch.setattr(main, "_rag_system", None)
+
+    data = chat_stub.ask(message)
+
+    _assert_uk_crisis_guidance(data)
+    question_log.assert_not_called()
+    file_log.assert_not_called()
+    operational_log.assert_any_call("event=crisis_response_served")
+    assert message not in repr(operational_log.call_args_list)
+    load_rag.assert_not_called()
+    chat_stub.create.assert_not_called()
+    chat_stub.search.assert_not_called()
+
+
+def test_ordinary_answer_still_logs_question_and_sources(chat_stub, monkeypatch):
+    from app import main
+
+    question = "How do I apply for a Blue Badge for my autistic child?"
+    url = "https://www.gov.uk/apply-blue-badge"
+    answer = "## Short Answer\nApply through your council."
+    chat_stub.queue_answer(answer, search_hit("Blue Badge", url), query="Blue Badge")
+    question_log = Mock()
+    monkeypatch.setattr(main, "_log_question", question_log)
+
+    assert chat_stub.ask(question)["answer"] == answer
+
+    question_log.assert_called_once_with(question, [url])
+
+
 @pytest.mark.parametrize("message", [
     "I cannot keep myself safe",
     "I can't keep myself safe tonight.",
