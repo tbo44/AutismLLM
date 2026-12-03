@@ -25,3 +25,15 @@ Changing the running checkout could disturb unfinished work or the live app.
 **How to apply:** Keep the watcher's successful checkpoint tied to the workspace
 commit, even when the verified remote tip is a temporary merge commit. Otherwise
 an unchanged workspace looks unsynced on every polling cycle.
+
+Refresh credentials only for explicit authentication rejection, with one refresh
+per sync attempt. Keep permission/rule rejections distinct from expired tokens,
+and retry the failed remote operation rather than restarting the whole backup.
+
+**Why:** Reconnecting cannot grant repository permissions or bypass protected
+branches. Replaying an entire backup after a late failure can repeat a push that
+already succeeded.
+
+**How to apply:** Keep early checks read-only, obtain credentials again from the
+connector rather than caching them across runs, and report unverified pushes as
+unverified even when the failure happened during the final remote check.

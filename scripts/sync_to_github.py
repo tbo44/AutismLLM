@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 GITHUB_REPO = "tbo44/AutismLLM"
@@ -55,12 +57,10 @@ def _get_github_token() -> str:
     repl_identity = os.environ.get("REPL_IDENTITY")
 
     if not hostname or not repl_identity:
-        sys.exit(
+        raise BackupFailure("authorization",
             "ERROR: REPLIT_CONNECTORS_HOSTNAME or REPL_IDENTITY env vars are not set.\n"
             "This script must run inside the Replit workspace."
         )
-
-    import urllib.request
 
     url = f"https://{hostname}/api/v2/connection?include_secrets=true"
     req = urllib.request.Request(
@@ -70,30 +70,55 @@ def _get_github_token() -> str:
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read())
-    except Exception as exc:
-        sys.exit(f"ERROR: Could not reach Replit connector proxy: {exc}")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise BackupFailure(
+                "authorization",
+                "Replit connector authorization was rejected. Ask the workspace owner to "
+                "check or reconnect GitHub in Replit Integrations, then retry."
+            ) from None
+        raise BackupFailure(
+            "authorization",
+            f"Replit connector proxy returned HTTP {exc.code}. Check service availability "
+            "and retry; no GitHub push was attempted."
+        ) from None
+    except (OSError, ValueError):
+        raise BackupFailure(
+            "authorization",
+            "Could not read GitHub authorization from the Replit connector proxy. "
+            "Check network/service availability and retry; if it persists, check "
+            "the GitHub connection in Replit Integrations."
+        ) from None
 
     connections = (
         data if isinstance(data, list)
-        else data.get("items", data.get("connections", []))
+        else data.get("items", data.get("connections", [])) if isinstance(data, dict)
+        else []
     )
+    if not isinstance(connections, list):
+        connections = []
     for conn in connections:
+        if not isinstance(conn, dict):
+            continue
         connector = conn.get("connector_name", "") or conn.get("connector", "")
-        if connector.lower() == "github":
+        if isinstance(connector, str) and connector.lower() == "github":
             # Token is nested under settings (from include_secrets=true)
-            settings = conn.get("settings", {})
+            settings = conn.get("settings") or {}
+            if not isinstance(settings, dict):
+                settings = {}
             token = settings.get("access_token")
             if not token:
                 # Fallback: check legacy secrets dict
-                secrets = conn.get("secrets", {})
+                secrets = conn.get("secrets") or {}
+                if not isinstance(secrets, dict):
+                    secrets = {}
                 token = secrets.get("access_token") or secrets.get("token")
-            if token:
+            if isinstance(token, str) and token.strip():
                 return token
 
-    sys.exit(
-        "ERROR: GitHub connection not found in Replit connector proxy.\n"
-        "Make sure the GitHub integration is connected to this Repl\n"
-        "(Replit sidebar → Integrations → GitHub → Connect)."
+    raise BackupFailure("authorization",
+        "GitHub connection or access token is unavailable from the Replit connector proxy. "
+        "Ask the workspace owner to check or reconnect GitHub in Replit Integrations, then retry."
     )
 
 
@@ -110,9 +135,12 @@ def _run(cmd: list[str], cwd: str | None = None, env: dict | None = None) -> str
         cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=180,
     )
     if result.returncode != 0:
-        print(result.stdout)
-        print(result.stderr)
-        raise GitCommandError(cmd, result.stdout + result.stderr)
+        output = result.stdout + result.stderr
+        token = (env or {}).get("MAYA_GITHUB_TOKEN")
+        if token:
+            output = output.replace(token, "[REDACTED]")
+        print(output, flush=True)
+        raise GitCommandError(cmd, output)
     return result.stdout.strip()
 
 
@@ -124,6 +152,8 @@ def sync_once() -> str:
             "authorization" if isinstance(exc, SystemExit) else "sync"
         )
         _record_failure(category)
+        if isinstance(exc, BackupFailure):
+            print(f"ERROR: {exc}", flush=True)
         raise
 
 
@@ -139,10 +169,6 @@ def _sync_once() -> str:
     temp_dir = tempfile.mkdtemp(prefix="maya-sync-")
     clone_dir = str(Path(temp_dir) / "repo")
     try:
-        print(f"📂  Cloning workspace → {clone_dir} …")
-        _run(["git", "clone", "--branch", "main", WORKSPACE, clone_dir])
-
-        _run(["git", "remote", "set-url", "origin", GITHUB_URL], cwd=clone_dir)
         # Keep credentials out of command arguments, git config, and logs.
         askpass = Path(temp_dir) / "github-askpass"
         askpass.write_text(
@@ -157,15 +183,53 @@ def _sync_once() -> str:
             "GIT_ASKPASS": str(askpass), "MAYA_GITHUB_TOKEN": token,
         }
         git = ["git", "-c", "credential.helper="]
+        refreshed = False
+
+        def remote_run(args, cwd=None):
+            """Retry explicit credential rejection once, without replaying a whole sync."""
+            nonlocal refreshed
+            while True:
+                try:
+                    return _run(git + args, cwd=cwd, env=env)
+                except GitCommandError as exc:
+                    diagnostic = exc.output.lower()
+                    invalid_token = any(marker in diagnostic for marker in (
+                        "authentication failed", "bad credentials", "invalid username or",
+                        "token has expired", "expired token", "error: 401",
+                    ))
+                    if invalid_token and not refreshed:
+                        refreshed = True
+                        print("GitHub rejected authorization; fetching a fresh token and "
+                              "retrying once.", flush=True)
+                        env["MAYA_GITHUB_TOKEN"] = _get_github_token()
+                        continue
+                    if invalid_token or any(marker in diagnostic for marker in (
+                        "permission denied", "denied to", "error: 403", "repository not found",
+                        "write access to repository not granted",
+                    )):
+                        raise BackupFailure(
+                            "authorization",
+                            "GitHub rejected repository access. Ask the workspace owner to "
+                            "check or reconnect GitHub in Replit Integrations and confirm "
+                            f"the connected account can write to {GITHUB_REPO}, then retry. "
+                            "Do not force-push."
+                        ) from None
+                    raise
+
+        print("Checking GitHub access before cloning or pushing.", flush=True)
+        remote = remote_run(["ls-remote", "--heads", GITHUB_URL, "refs/heads/main"])
+        print(f"Cloning workspace → {clone_dir} …", flush=True)
+        _run(["git", "clone", "--branch", "main", WORKSPACE, clone_dir])
+        _run(["git", "remote", "set-url", "origin", GITHUB_URL], cwd=clone_dir)
         local_head = _run(["git", "rev-parse", "refs/heads/main"], cwd=clone_dir)
         # A remote writer may advance main between fetch and push. Retry only
         # explicit non-fast-forward rejections, with a bounded fresh fetch/merge.
         for attempt in range(3):
-            remote = _run(git + ["ls-remote", "--heads", "origin", "refs/heads/main"],
-                          cwd=clone_dir, env=env)
+            if attempt:
+                remote = remote_run(["ls-remote", "--heads", "origin", "refs/heads/main"],
+                                    cwd=clone_dir)
             if remote:
-                _run(git + ["fetch", "--no-tags", "origin", "refs/heads/main"],
-                     cwd=clone_dir, env=env)
+                remote_run(["fetch", "--no-tags", "origin", "refs/heads/main"], cwd=clone_dir)
                 try:
                     _run(git + [
                         "-c", "user.name=Maya GitHub Backup",
@@ -185,13 +249,17 @@ def _sync_once() -> str:
                     ) from exc
             print(f"Pushing combined main history → github.com/{GITHUB_REPO} …", flush=True)
             try:
-                _run(git + ["push", "origin", "refs/heads/main:refs/heads/main"],
-                     cwd=clone_dir, env=env)
+                remote_run(["push", "origin", "refs/heads/main:refs/heads/main"], cwd=clone_dir)
                 break
             except GitCommandError as exc:
                 if not ("[rejected]" in exc.output and
                         ("non-fast-forward" in exc.output or "fetch first" in exc.output)):
-                    raise
+                    raise BackupFailure(
+                        "sync",
+                        "GitHub push failed or was rejected. Check repository rules, branch "
+                        "protection, connected-account write permission, and network access "
+                        "before retrying. Do not force-push; backup is not verified."
+                    ) from None
                 if attempt == 2:
                     raise BackupFailure(
                         "remote_changed",
@@ -202,7 +270,7 @@ def _sync_once() -> str:
                       flush=True)
         combined_head = _run(["git", "rev-parse", "refs/heads/main"], cwd=clone_dir)
         try:
-            remote = _run(git + ["ls-remote", "origin", "refs/heads/main"], cwd=clone_dir, env=env)
+            remote = remote_run(["ls-remote", "origin", "refs/heads/main"], cwd=clone_dir)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
             raise BackupFailure("verification", "GitHub verification could not complete.") from exc
         if not remote or remote.split()[0] != combined_head:

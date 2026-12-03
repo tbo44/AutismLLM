@@ -226,7 +226,7 @@ def test_other_push_failures_are_not_treated_as_divergence(repositories, monkeyp
         return original_run(cmd, cwd=cwd, env=env)
 
     monkeypatch.setattr(sync, "_run", reject)
-    with pytest.raises(sync.GitCommandError):
+    with pytest.raises(sync.BackupFailure, match="connected account can write"):
         sync.sync_once()
     assert len(pushes) == 1
     assert git(remote, "for-each-ref", "refs/heads") == ""
@@ -307,3 +307,76 @@ def test_watcher_reports_failure_and_retries(monkeypatch, tmp_path, capsys):
     assert "GitHub sync failed; retrying in 60 seconds: Cannot safely merge" in (
         capsys.readouterr().out
     )
+
+
+@pytest.mark.parametrize("stage", ["preflight", "fetch", "push", "verification"])
+def test_expired_token_refreshes_once_and_finishes(
+    repositories, monkeypatch, capsys, stage,
+):
+    workspace, remote = repositories
+    sync.sync_once()  # Give fetch a remote branch to read.
+    tokens = iter(["expired-test-token", "fresh-test-token"])
+    monkeypatch.setattr(sync, "_get_github_token", lambda: next(tokens))
+    original_run = sync._run
+    failed = []
+
+    def expired(cmd, cwd=None, env=None):
+        target = (
+            ("ls-remote" in cmd and "--heads" in cmd) if stage == "preflight"
+            else ("ls-remote" in cmd and "--heads" not in cmd) if stage == "verification"
+            else stage in cmd
+        )
+        if target and env["MAYA_GITHUB_TOKEN"] == "expired-test-token":
+            failed.append(True)
+            raise sync.GitCommandError(cmd, "fatal: Authentication failed")
+        return original_run(cmd, cwd=cwd, env=env)
+
+    monkeypatch.setattr(sync, "_run", expired)
+    assert sync.sync_once() == git(workspace, "rev-parse", "main")
+    assert len(failed) == 1
+    assert read_record(sync.STATUS_PATH)["outcome"] == "success"
+    assert "retrying once" in capsys.readouterr().out
+
+
+def test_persistent_invalid_token_stops_before_clone(repositories, monkeypatch, capsys):
+    _, remote = repositories
+    calls = []
+    tokens = []
+
+    def token():
+        tokens.append(True)
+        return "invalid-test-token"
+
+    def reject(cmd, **kwargs):
+        calls.append(cmd)
+        raise sync.GitCommandError(cmd, "fatal: Authentication failed")
+
+    monkeypatch.setattr(sync, "_get_github_token", token)
+    monkeypatch.setattr(sync, "_run", reject)
+    with pytest.raises(sync.BackupFailure, match="Replit Integrations"):
+        sync.sync_once()
+    assert len(tokens) == len(calls) == 2
+    assert all("ls-remote" in cmd for cmd in calls)
+    assert read_record(sync.STATUS_PATH)["last_failure"]["category"] == "authorization"
+    assert "ERROR: GitHub rejected repository access" in capsys.readouterr().out
+    assert git(remote, "for-each-ref", "refs/heads") == ""
+
+
+def test_branch_protection_rejection_is_actionable_without_auth_retry(
+    repositories, monkeypatch, capsys,
+):
+    original_run = sync._run
+    pushes = []
+
+    def reject(cmd, cwd=None, env=None):
+        if "push" in cmd:
+            pushes.append(True)
+            raise sync.GitCommandError(cmd, "remote: GH006: Protected branch update failed")
+        return original_run(cmd, cwd=cwd, env=env)
+
+    monkeypatch.setattr(sync, "_run", reject)
+    with pytest.raises(sync.BackupFailure, match="branch protection"):
+        sync.sync_once()
+    assert len(pushes) == 1
+    assert "Do not force-push" in capsys.readouterr().out
+    assert read_record(sync.STATUS_PATH)["last_success"] is None
