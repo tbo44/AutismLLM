@@ -1543,6 +1543,37 @@ var _crawlToken = '';
 var _pollTimer  = null;
 var _pollInterval = 4000; // ms between status checks
 var _emailThrottleTimer = null;
+var _idleStatusTimer = null;
+var _idleStatusPending = false;
+
+// Read-only background refresh uses the staff session, never a token prompt.
+// Do not apply crawl controls/history here: a manual start may be in flight.
+async function _refreshIdleEmailAlerts() {{
+  if (_pollTimer !== null || _idleStatusPending) {{ return; }}
+  _idleStatusPending = true;
+  try {{
+    var response = await fetch('/admin/crawl/status', {{
+      credentials: 'same-origin', cache: 'no-store',
+      signal: AbortSignal.timeout(10000)
+    }});
+    if (response.status === 401 || response.status === 403) {{
+      clearInterval(_idleStatusTimer);
+      _idleStatusTimer = null;
+      return;
+    }}
+    if (!response.ok) {{ return; }}
+    var data = await response.json();
+    // An active poll may have started while this request was waiting.
+    if (_pollTimer === null && data.email_alerts) {{
+      _renderEmailAlerts(data.email_alerts);
+    }}
+  }} catch (e) {{ /* Keep previous status; retry on the next quiet refresh. */ }}
+  finally {{ _idleStatusPending = false; }}
+}}
+
+document.addEventListener('DOMContentLoaded', function() {{
+  _idleStatusTimer = setInterval(_refreshIdleEmailAlerts, 60000);
+}});
 
 /* Stable sessionStorage key — cleared automatically when the tab closes. */
 var _TOKEN_KEY = 'maya_admin_crawl_token';
@@ -1917,6 +1948,9 @@ function clearTestAlertKey() {{
 }}
 function clearAdminSession() {{
   clearTestAlertKey();
+  clearInterval(_idleStatusTimer);
+  _idleStatusTimer = null;
+  _stopPolling();
   _crawlToken = '';
   try {{ sessionStorage.removeItem(_TOKEN_KEY); }} catch (e) {{ }}
 }}
@@ -2805,9 +2839,16 @@ async def admin_crawl_expiring(authorization: str | None = Header(default=None))
 
 
 @app.get("/admin/crawl/status")
-async def admin_crawl_status(authorization: str | None = Header(default=None)):
-    """Return the status of the last (or current) crawl+reindex run."""
-    _verify_admin_token(authorization)
+async def admin_crawl_status(
+    authorization: str | None = Header(default=None),
+    x_admin_token: str | None = Header(default=None),
+    session_cookie: str | None = Cookie(default=None, alias=_ADMIN_COOKIE_NAME),
+):
+    """Read status using crawl credentials or the dashboard's staff session."""
+    if authorization:
+        _verify_admin_token(authorization)
+    else:
+        _check_admin_token(x_admin_token, session_cookie)
     next_run = (
         _next_scheduled_run().isoformat() if _SCHEDULED_REINDEX_ENABLED else None
     )
