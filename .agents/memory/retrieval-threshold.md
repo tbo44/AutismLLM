@@ -44,6 +44,17 @@ across either threshold without a seed or code change.
 **How to apply:** evaluate the strict and second-tier recall and off-topic
 assertions with both revisions before updating the test baseline.
 
+## Offline enforcement on Replit
+
+Use a kernel socket filter in a fresh process for the offline test phase.
+
+**Why:** Replit's task runner denies unprivileged network namespaces, so a
+passing check based only on `unshare --net` elsewhere won't work here.
+Hugging Face's offline flag alone doesn't block other libraries' network calls.
+
+**How to apply:** Keep model staging outside the blocked process. On Replit,
+the host can provide `libseccomp` even when Nix Python cannot find it by name.
+
 ## Second-tier gate (July 2026)
 - Recall fix that closed all five original KNOWN_GAPS without touching 0.8: when
   nothing clears the strict bar, `apply_relevance_gate` may return the SINGLE

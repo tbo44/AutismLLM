@@ -321,32 +321,42 @@ These checks embed the seed into a fresh ChromaDB collection using the real
 `scripts/cache_retrieval_model.py`. They don't use the live database, an LLM,
 or the app's `EMBEDDING_MODEL` setting.
 
-After installing the project's Python dependencies, run setup once from the
-project root on a machine that can reach Hugging Face:
+Replit task validation runs `retrieval-coverage` before changes are ready to
+apply. To run the same check yourself, install the project's Python dependencies
+and run this from the project root on Linux with `libseccomp.so.2`:
 
 ```bash
-python -m scripts.cache_retrieval_model
+python -m scripts.check_retrieval_coverage
 ```
 
-Setup downloads the pinned weights and model files to the Hugging Face Hub
-cache. Use the same cache for pytest. For an offline runner, set `HF_HUB_CACHE`
-to a shared or copied Hub cache directory before running pytest. If copying
-the cache, include both `snapshots/` and `blobs/` for the model, since the
-snapshot can contain links to the blobs. Don't commit model weights to Git.
+The check reuses the Hugging Face Hub cache entry for the exact model and
+revision, not the latest cached version. On a miss it runs the staging script
+before starting pytest in a fresh process with network sockets blocked. If it
+can't provision the cache or enforce the network block, it fails without
+running pytest.
+
+- `RETRIEVAL CACHE PROVISIONING FAILED`: the pinned files could not be staged.
+  Check connectivity to Hugging Face and cache permissions.
+- `RETRIEVAL NETWORK ISOLATION FAILED`: the runner could not block network
+  access. Check that `libseccomp.so.2` and seccomp filtering are available.
+- `RETRIEVAL COVERAGE FAILED`: pytest ran; read its output for the failing test
+  or fixture.
+
+For an offline runner, first run `python -m scripts.cache_retrieval_model` on a
+connected machine, then point `HF_HUB_CACHE` at the shared or copied cache.
+Include both `snapshots/` and `blobs/`, since snapshots can contain links to the
+blobs. Don't commit the weights to Git.
+
+With that cache in place, you can also run just the suite (without the merge
+check's OS-level network block):
 
 ```bash
 python -m pytest tests/test_retrieval_coverage.py -v
-
-# Optional verification on Linux with unprivileged user namespaces enabled:
-unshare --user --map-root-user --net \
-  python -m pytest tests/test_retrieval_coverage.py -v
 ```
 
-Pytest always loads the snapshot locally and never tries to fill the cache.
-`RETRIEVAL MODEL SETUP` means the pinned snapshot is missing or incomplete,
-not that Maya returned a wrong result. If setup cannot download the files,
-stage them from a connected machine. Retrieval, threshold, and precision
-assertions run only after the real model has loaded.
+The suite loads the pinned snapshot locally and never fills the cache.
+`RETRIEVAL MODEL SETUP` in pytest output means the snapshot is missing or
+incomplete, not that Maya returned a wrong result.
 
 ### Live LLM checks
 
