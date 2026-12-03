@@ -236,7 +236,20 @@ def test_admin_provider_pause_is_not_read_without_auth(
     llm_client.rate_limit_remaining_seconds.assert_not_called()
 
 
-def test_admin_provider_pause_is_unavailable_before_client_loads(admin_token, monkeypatch):
+@pytest.fixture
+def pause_clock(monkeypatch):
+    clock = [datetime(2026, 12, 3, 17, 30, 0, tzinfo=timezone.utc)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz) if tz else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(main, "datetime", Clock)
+    return clock
+
+
+def test_admin_provider_pause_is_unavailable_before_client_loads(admin_token, monkeypatch, pause_clock):
     monkeypatch.setattr(main, "_rag_system", None)
     load_rag = Mock(side_effect=AssertionError("Admin status must not initialize RAG"))
     monkeypatch.setattr(main, "_load_rag_system", load_rag)
@@ -247,6 +260,9 @@ def test_admin_provider_pause_is_unavailable_before_client_loads(admin_token, mo
     assert "Status unavailable" in response.text
     assert "No active pause" not in response.text
     assert "Local to the serving process only" in response.text
+    assert 'id="providerPauseCheckedAt" datetime="2026-12-03T17:30:00Z"' in response.text
+    assert "2026-12-03 17:30:00 UTC" in response.text
+    assert "not a live countdown or global provider status" in response.text
 
     for reader in ("_read_feedback_log", "_read_questions_stats", "_read_kb_health"):
         monkeypatch.setattr(main, reader, Mock(side_effect=AssertionError("Refresh must not rebuild dashboard")))
@@ -257,11 +273,14 @@ def test_admin_provider_pause_is_unavailable_before_client_loads(admin_token, mo
         "badge": "badge-none",
         "label": "Status unavailable",
         "detail": "The provider client is not ready in this process.",
+        "checked_at": "2026-12-03T17:30:00Z",
     }
     load_rag.assert_not_called()
 
 
-def test_admin_provider_pause_shows_current_local_snapshot(admin_token, clear_login_attempts, monkeypatch, caplog):
+def test_admin_provider_pause_shows_current_local_snapshot(
+    admin_token, clear_login_attempts, monkeypatch, caplog, pause_clock,
+):
     from rag import llm_client as llm_module
 
     now = 100.0
@@ -277,6 +296,7 @@ def test_admin_provider_pause_shows_current_local_snapshot(admin_token, clear_lo
         assert "No active pause" in admin.get("/admin").text
         assert admin.get("/admin/provider-pause").json()["label"] == "No active pause"
 
+        pause_clock[0] += timedelta(seconds=10)
         llm_client._record_provider_429("test", httpx.Headers({
             "Retry-After": "45", "X-Provider-Detail": "private-provider-detail",
         }))
@@ -288,6 +308,8 @@ def test_admin_provider_pause_shows_current_local_snapshot(admin_token, clear_lo
             assert "Provider calls paused" in response.text
             assert "About 45 seconds remaining" in response.text
             assert "Local to the serving process only" in response.text
+            assert 'id="providerPauseCheckedAt" datetime="2026-12-03T17:30:10Z"' in response.text
+            pause_clock[0] += timedelta(seconds=2)
             refreshed = admin.get("/admin/provider-pause")
             assert refreshed.status_code == 200
             assert refreshed.headers["cache-control"] == "no-store"
@@ -295,6 +317,7 @@ def test_admin_provider_pause_shows_current_local_snapshot(admin_token, clear_lo
                 "badge": "badge-run",
                 "label": "Provider calls paused",
                 "detail": "About 45 seconds remaining.",
+                "checked_at": "2026-12-03T17:30:12Z",
             }
             for private_value in ("private-test-model", "private-test-key", "private-provider-detail"):
                 assert private_value not in response.text
@@ -304,10 +327,12 @@ def test_admin_provider_pause_shows_current_local_snapshot(admin_token, clear_lo
             assert admin.get("/admin/provider-pause").json()["detail"] == "About 1 second remaining."
 
             now = 145.0
+            pause_clock[0] += timedelta(seconds=45)
             assert admin.get("/admin/provider-pause").json() == {
                 "badge": "badge-ok",
                 "label": "No active pause",
                 "detail": "No local rate-limit pause is active.",
+                "checked_at": "2026-12-03T17:30:57Z",
             }
 
         assert not any(record.name == llm_module.__name__ for record in caplog.records)

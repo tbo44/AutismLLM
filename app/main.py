@@ -1003,28 +1003,33 @@ def _provider_pause_seconds() -> float | None:
 
 def _provider_pause_display(seconds: float | None) -> dict[str, str]:
     if seconds is None:
-        return {
+        snapshot = {
             "badge": "badge-none",
             "label": "Status unavailable",
             "detail": "The provider client is not ready in this process.",
         }
-    if seconds > 0:
+    elif seconds > 0:
         remaining = math.ceil(seconds)
         unit = "second" if remaining == 1 else "seconds"
-        return {
+        snapshot = {
             "badge": "badge-run",
             "label": "Provider calls paused",
             "detail": f"About {remaining:,} {unit} remaining.",
         }
+    else:
+        snapshot = {
+            "badge": "badge-ok",
+            "label": "No active pause",
+            "detail": "No local rate-limit pause is active.",
+        }
     return {
-        "badge": "badge-ok",
-        "label": "No active pause",
-        "detail": "No local rate-limit pause is active.",
+        **snapshot,
+        "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
 
 
 def _render_admin_html(
-    feedback: list[dict], stats: dict, kb: dict, *, provider_pause_seconds: float | None = None,
+    feedback: list[dict], stats: dict, kb: dict, *, provider_pause: dict[str, str] | None = None,
 ) -> str:
     """Build and return the admin dashboard as a self-contained HTML string."""
     github_backup_html = render_github_backup_status()
@@ -1034,7 +1039,8 @@ def _render_admin_html(
         Path(__file__).resolve().parent.parent / "static" / "admin-test-attempts.js"
     ).read_text(encoding="utf-8")
 
-    provider_pause = _provider_pause_display(provider_pause_seconds)
+    if provider_pause is None:
+        provider_pause = _provider_pause_display(None)
     timeouts = timeout_metrics.snapshot()["counts"]
 
     def _esc(s: str) -> str:
@@ -1275,6 +1281,9 @@ def _render_admin_html(
   <p aria-live="polite" aria-atomic="true"><span id="providerPauseBadge" class="badge {provider_pause['badge']}">{provider_pause['label']}</span>
     <span id="providerPauseDetail">{provider_pause['detail']}</span></p>
   <p>Local to the serving process only.</p>
+  <p>Snapshot last read successfully:
+    <time id="providerPauseCheckedAt" datetime="{_esc(provider_pause['checked_at'])}">{_esc(provider_pause['checked_at'].replace('T', ' ').replace('Z', ' UTC'))}</time>.
+    Remaining time is an estimate from that read, not a live countdown or global provider status.</p>
   <button id="providerPauseRefresh" type="button" class="reindex-btn" onclick="refreshProviderPause()">Refresh pause status</button>
   <span id="providerPauseMessage" class="reindex-msg" role="status"></span>
 </section>
@@ -1508,13 +1517,19 @@ async function refreshProviderPause() {{
     if (!response.ok) throw new Error('Pause status request failed');
     var pause = await response.json();
     if (!pause || !['badge-none', 'badge-run', 'badge-ok'].includes(pause.badge) ||
-        typeof pause.label !== 'string' || typeof pause.detail !== 'string') {{
+        typeof pause.label !== 'string' || typeof pause.detail !== 'string' ||
+        typeof pause.checked_at !== 'string' ||
+        !/^\\d{{4}}-\\d{{2}}-\\d{{2}}T\\d{{2}}:\\d{{2}}:\\d{{2}}Z$/.test(pause.checked_at) ||
+        !Number.isFinite(Date.parse(pause.checked_at))) {{
       throw new Error('Invalid pause status');
     }}
     var badge = document.getElementById('providerPauseBadge');
     badge.className = 'badge ' + pause.badge;
     badge.textContent = pause.label;
     document.getElementById('providerPauseDetail').textContent = pause.detail;
+    var checkedAt = document.getElementById('providerPauseCheckedAt');
+    checkedAt.setAttribute('datetime', pause.checked_at);
+    checkedAt.textContent = pause.checked_at.replace('T', ' ').replace('Z', ' UTC');
     message.textContent = 'Refreshed.';
   }} catch (e) {{
     message.textContent = 'Could not refresh pause status. Showing the previous status; try again.';
@@ -2340,7 +2355,8 @@ async def admin_dashboard(
     feedback = _read_feedback_log(limit=50)
     stats = _read_questions_stats()
     kb = _read_kb_health()
-    html = _render_admin_html(feedback, stats, kb, provider_pause_seconds=_provider_pause_seconds())
+    provider_pause = _provider_pause_display(_provider_pause_seconds())
+    html = _render_admin_html(feedback, stats, kb, provider_pause=provider_pause)
     return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
 
 
