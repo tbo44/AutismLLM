@@ -2,6 +2,7 @@
 Tests for crawling and re-indexing pipeline.
 
 Covers:
+  - chunk_document(): correct chunk totals and sequential zero-based indices.
   - dedupe_crawled_chunks(): URL already in seed is dropped; new URL chunks are kept.
   - save_crawled_chunks(): writes a JSONL file to data/raw/; no-ops on empty input.
   - CrawlCache: persist, reload, and return cached chunks per URL.
@@ -37,6 +38,7 @@ from rag.crawler import (
     dedupe_crawled_chunks,
     save_crawled_chunks,
 )
+from rag.sources import SourceAuthority
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -55,6 +57,49 @@ def _make_chunk(url: str, chunk_index: int = 0) -> dict:
             "location_specific": False,
         },
     }
+
+
+# ── chunk_document ────────────────────────────────────────────────────────────
+
+
+class TestChunkDocument:
+    def _make_document(self, word_count):
+        return CrawledDocument(
+            url="https://example.com/chunked-page",
+            title="Test Page",
+            content=" ".join(f"word{i}" for i in range(word_count)),
+            source_name="Test Source",
+            authority=SourceAuthority.GOVERNMENT,
+            crawled_at=datetime(2026, 8, 15, tzinfo=timezone.utc),
+            word_count=word_count,
+            section_headers=[],
+            metadata={},
+        )
+
+    @pytest.mark.parametrize("word_count", [21, 26])
+    def test_multi_chunk_totals_match_actual_count(self, word_count):
+        """Every chunk must have its placeholder total replaced before returning."""
+        chunks = chunk_document(self._make_document(word_count), chunk_size=10, overlap=2)
+
+        assert len(chunks) > 1, "The document must exercise the multi-chunk path."
+        for chunk in chunks:
+            assert chunk["metadata"]["total_chunks"] == len(chunks)
+
+    @pytest.mark.parametrize("word_count", [21, 26])
+    def test_multi_chunk_indices_are_sequential_from_zero(self, word_count):
+        chunks = chunk_document(self._make_document(word_count), chunk_size=10, overlap=2)
+
+        assert len(chunks) > 1, "The document must exercise the multi-chunk path."
+        assert [chunk["metadata"]["chunk_index"] for chunk in chunks] == list(range(len(chunks)))
+
+    @pytest.mark.parametrize("word_count", [9, 10])
+    def test_single_chunk_has_zero_index_and_total_one(self, word_count):
+        """Documents below or exactly at the size limit use the fast path."""
+        chunks = chunk_document(self._make_document(word_count), chunk_size=10, overlap=2)
+
+        assert len(chunks) == 1
+        assert chunks[0]["metadata"]["chunk_index"] == 0
+        assert chunks[0]["metadata"]["total_chunks"] == 1
 
 
 # ── dedupe_crawled_chunks ─────────────────────────────────────────────────────
