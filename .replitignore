@@ -1,0 +1,11 @@
+# Package download caches are not runtime dependencies.
+.cache/pip/
+.cache/typescript/
+.pytest_cache/
+__pycache__/
+tests/
+# Leftover GPU packages from earlier installs are not used by CPU PyTorch.
+.pythonlibs/lib/python3.11/site-packages/nvidia/
+.pythonlibs/lib/python3.11/site-packages/nvidia_*.dist-info/
+.pythonlibs/lib/python3.11/site-packages/triton/
+.pythonlibs/lib/python3.11/site-packages/triton-*.dist-info/

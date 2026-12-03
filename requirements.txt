@@ -1,3 +1,6 @@
+# CPU-only PyTorch avoids bundling several GB of unused CUDA libraries.
+--extra-index-url=https://download.pytorch.org/whl/cpu
+torch==2.8.0+cpu
 fastapi==0.114.2
 uvicorn[standard]==0.30.6
 pydantic==2.9.2

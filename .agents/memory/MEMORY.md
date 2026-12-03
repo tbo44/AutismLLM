@@ -15,3 +15,4 @@
 - [Reading-level model comparisons](reading-level-model-comparisons.md) — complete answer pairs are the unit of quality; request failures measure provider availability instead.
 - [Embedding index identity](embedding-index-identity.md) — unknown model provenance must block retrieval; matching vector dimensions cannot prove compatibility.
 - [Crisis logging privacy](crisis-log-privacy.md) — crisis requests are deliberately excluded from question analytics; a fixed operational event is sufficient.
+- [CPU-only publishing](cpu-only-publishing.md) — default PyTorch pulled in multi-GB CUDA libraries; CPU replacement alone leaves unused GPU dependencies behind.
