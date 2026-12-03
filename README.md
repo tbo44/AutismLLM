@@ -241,6 +241,23 @@ python scripts/reindex.py --no-reset      # add without clearing
 python scripts/reindex.py --seed-file data/my_data.jsonl
 ```
 
+Embedding model compatibility is checked at startup and before searches or
+additions, including models with the same vector size. New collections record
+the model identity and dimension. Existing collections with a different model
+or without recorded identity are **not** relabelled, cleared, or trusted
+automatically. Search is blocked, and `/admin` shows a maintenance message.
+Changing `EMBEDDING_MODEL` in a running process also blocks use until recovery.
+
+To recover, have a maintainer back up `chroma_db/`, confirm the intended
+`EMBEDDING_MODEL`, and explicitly run `python scripts/reindex.py` from the
+project root using the same model setting and index directory as the app.
+This replaces the collection using the seed data (use `--crawl` if fresh web
+content is also needed); `--no-reset` cannot fix an incompatible index. Restart
+the app after rebuilding. Local model directories are identified by resolved
+path, not inferred to be equivalent to a Hub model. Keep model files immutable
+at that path: this check does not fingerprint weights or detect upstream changes
+published under the same model name.
+
 Prints a per-category chunk summary. Raw crawl output is saved to `data/raw/` with deduplication against seed URLs.
 
 ### Retrieval tuning

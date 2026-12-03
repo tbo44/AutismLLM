@@ -81,13 +81,17 @@ def main():
     # 1. Initialise vector store
     # ------------------------------------------------------------------ #
     logger.info("Initialising vector store...")
-    from rag.vector_store import UKAutismVectorStore
+    from rag.vector_store import UKAutismVectorStore, IndexCompatibilityError
 
     vector_store = UKAutismVectorStore()
-    vector_store.initialize()
+    try:
+        vector_store.initialize(for_reindex=not args.no_reset)
+    except IndexCompatibilityError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
 
     if not args.no_reset:
-        logger.info("Resetting existing collection...")
+        logger.warning("Explicit rebuild: replacing the existing collection with the selected embedding model.")
         vector_store.reset_collection()
         logger.info("Collection cleared.")
 

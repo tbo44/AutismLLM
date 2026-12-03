@@ -122,6 +122,7 @@ _ADMIN_SESSION_PATTERN = re.compile(r"v1\.([0-9]{1,12})\.[A-Za-z0-9_-]{43}\.([0-
 app = FastAPI(title="Maya – Autism Hounslow Assistant", version="2.0.0")
 
 _rag_system = None
+_index_compatibility_error = None
 _startup_complete = False
 # Keep provider-backed chats serial as before, without blocking the request
 # loop or taking shared worker threads while queued. Loads and reloads use
@@ -211,13 +212,19 @@ async def stop_backup_monitor():
 
 
 def _load_rag_system(*, force_reload=False):
-    global _rag_system
+    global _rag_system, _index_compatibility_error
     if not force_reload and _rag_system is not None and _rag_system.initialized:
         return _rag_system
     start_time = datetime.now()
     from rag.rag_system import get_rag_system
+    from rag.vector_store import IndexCompatibilityError
     rag_system = get_rag_system() if _rag_system is None or force_reload else _rag_system
-    rag_system.initialize()
+    try:
+        rag_system.initialize()
+    except IndexCompatibilityError as exc:
+        _index_compatibility_error = str(exc)
+        raise
+    _index_compatibility_error = None
     _rag_system = rag_system
     elapsed = (datetime.now() - start_time).total_seconds()
     logger.info(f"✅ RAG system loaded in {elapsed:.1f}s")
@@ -871,11 +878,13 @@ def _read_kb_health() -> dict:
       - history: recent re-index runs parsed from logs/reindex.log
     """
     total_chunks = None
+    compatibility_error = _index_compatibility_error
     try:
         if _rag_system is not None and getattr(_rag_system, "vector_store", None):
             cs = _rag_system.vector_store.get_collection_stats()
             if isinstance(cs, dict):
                 total_chunks = cs.get("total_chunks")
+                compatibility_error = cs.get("error")
     except Exception:
         total_chunks = None
 
@@ -894,6 +903,7 @@ def _read_kb_health() -> dict:
 
     return {
         "total_chunks": total_chunks,
+        "compatibility_error": compatibility_error,
         "running": _crawl_status["running"],
         "last_run": _crawl_status["last_run"],
         "last_result": _crawl_status["last_result"],
@@ -1062,6 +1072,10 @@ def _render_admin_html(
         kb_alert_html = (
             f'<div class="alert">⚠️ {_esc(alert["message"])} '
             f'<span class="alert-at">({_fmt_uk_time(alert.get("at"))})</span></div>'
+        )
+    if kb.get("compatibility_error"):
+        kb_alert_html += (
+            f'<div class="alert" role="alert">{_esc(kb["compatibility_error"])}</div>'
         )
 
     # ── Email alert status ─────────────────────────────────────────────────

@@ -12,7 +12,7 @@ from enum import Enum
 
 from .answerer import ChatTimeout
 from .crawler import crawl_and_chunk_all
-from .vector_store import UKAutismVectorStore
+from .vector_store import UKAutismVectorStore, IndexCompatibilityError
 from .llm_client import UKAutismLLMClient
 from .retriever import UKAutismRetriever
 from .citations import CitationFormatter
@@ -194,7 +194,17 @@ Please feel free to ask me about any of these topics!"""
                 return {"answer": off_topic_response, "sources": []}
             
             # Retrieve relevant information
-            retrieval_result = self.retriever.retrieve(user_question)
+            try:
+                retrieval_result = self.retriever.retrieve(user_question)
+            except IndexCompatibilityError:
+                return {
+                    "answer": (
+                        "The knowledge base is temporarily unavailable while its search "
+                        "index needs maintenance. Please try again later."
+                    ),
+                    "sources": [],
+                    "error": "index_incompatible",
+                }
 
             if retrieval_result.get("rate_limited"):
                 return {

@@ -5,7 +5,9 @@ Handles embeddings, storage, and retrieval with authority-based ranking
 
 import chromadb
 from chromadb.config import Settings
+from chromadb.errors import InvalidCollectionException
 from sentence_transformers import SentenceTransformer
+from pathlib import Path
 import os
 import logging
 from typing import List, Dict, Any, Optional
@@ -16,6 +18,19 @@ import asyncio
 from .sources import SourceAuthority
 
 logger = logging.getLogger(__name__)
+
+class IndexCompatibilityError(RuntimeError):
+    """The stored vectors cannot safely be used with the selected model."""
+
+
+def _model_identity(name: str) -> str:
+    """Normalise the standard Hub alias; local models remain path-specific."""
+    if Path(name).is_dir():
+        return "local:" + str(Path(name).resolve())
+    if "/" not in name:
+        name = "sentence-transformers/" + name
+    return "hub:" + name
+
 
 class UKAutismVectorStore:
     def __init__(
@@ -31,8 +46,10 @@ class UKAutismVectorStore:
         self.collection = None
         self.embedder = None
         self.collection_name = "uk_autism_knowledge"
+        self.embedding_model_identity = None
+        self.embedding_dimension = None
         
-    def initialize(self):
+    def initialize(self, *, for_reindex: bool = False):
         """Initialize ChromaDB and sentence transformer"""
         logger.info("Initializing vector store...")
         
@@ -53,6 +70,8 @@ class UKAutismVectorStore:
         )
         logger.info(f"Loading embedding model: {embedding_model_name}")
         self.embedder = SentenceTransformer(embedding_model_name, local_files_only=local_only)
+        self.embedding_model_identity = _model_identity(embedding_model_name)
+        self.embedding_dimension = self.embedder.get_sentence_embedding_dimension()
         
         # Create ChromaDB embedding function class
         class SentenceTransformerEmbeddingFunction:
@@ -74,17 +93,61 @@ class UKAutismVectorStore:
                 embedding_function=embedding_function
             )
             logger.info(f"Loaded existing collection: {self.collection_name}")
-        except Exception:
+        except InvalidCollectionException:
             # Collection doesn't exist, create it
             self.collection = self.client.create_collection(
                 name=self.collection_name,
                 embedding_function=embedding_function,
-                metadata={"description": "UK Autism Facts Knowledge Base"}
+                metadata={
+                    "description": "UK Autism Facts Knowledge Base",
+                    "embedding_model": self.embedding_model_identity,
+                    "embedding_dimension": self.embedding_dimension,
+                    "embedding_identity_version": 1,
+                }
             )
             logger.info(f"Created new collection: {self.collection_name}")
+        # Only explicit rebuilding may open an incompatible collection. Search
+        # and add still check independently, so this is not an operational bypass.
+        if not for_reindex:
+            self.check_compatibility()
+
+    def check_compatibility(self):
+        """Fail closed, without modifying legacy or incompatible collections."""
+        if self.collection is None or self.embedder is None:
+            raise IndexCompatibilityError("Knowledge index is not initialized.")
+        selected = self.embedding_model_path or os.environ.get(
+            "EMBEDDING_MODEL", "all-MiniLM-L6-v2"
+        )
+        # Fetch fresh metadata: another process may have rebuilt the index.
+        current = self.client.get_collection(name=self.collection_name)
+        metadata = current.metadata or {}
+        reason = None
+        if _model_identity(selected) != self.embedding_model_identity:
+            reason = "The embedding model setting changed after startup."
+        elif metadata.get("embedding_identity_version") != 1 or not metadata.get("embedding_model"):
+            reason = "The knowledge index has no verified embedding model identity."
+        elif metadata["embedding_model"] != self.embedding_model_identity:
+            reason = (
+                f"The knowledge index was built with {metadata['embedding_model']!r}, "
+                f"not {self.embedding_model_identity!r}."
+            )
+        elif metadata.get("embedding_dimension") != self.embedding_dimension:
+            reason = "The knowledge index embedding vector size does not match the loaded model."
+        if reason:
+            message = (
+                f"{reason} Search and additions are blocked to avoid incorrect results. "
+                "Have a maintainer back up the knowledge index, confirm EMBEDDING_MODEL, "
+                "then run `python scripts/reindex.py` without --no-reset using the same "
+                "model setting and index directory as the app. This rebuild replaces the "
+                "existing collection. Restart the app afterwards. "
+                "The existing collection has not been changed by this check."
+            )
+            logger.error(message)
+            raise IndexCompatibilityError(message)
     
     def add_documents(self, chunks: List[Dict[str, Any]]):
         """Add document chunks to the vector store"""
+        self.check_compatibility()
         if not chunks:
             logger.warning("No chunks provided to add")
             return
@@ -138,6 +201,7 @@ class UKAutismVectorStore:
         """
         Search the vector store with authority-based ranking
         """
+        self.check_compatibility()
         if not self.collection:
             logger.error("Vector store not initialized")
             return []
@@ -208,6 +272,7 @@ class UKAutismVectorStore:
             return {"error": "Collection not initialized"}
         
         try:
+            self.check_compatibility()
             count = self.collection.count()
             
             # Get sample of metadata to analyze sources
@@ -246,3 +311,4 @@ class UKAutismVectorStore:
                 
             except Exception as e:
                 logger.error(f"Error resetting collection: {str(e)}")
+                raise

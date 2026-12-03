@@ -8,7 +8,7 @@ import logging
 import re
 
 from .answerer import ChatTimeout
-from .vector_store import UKAutismVectorStore
+from .vector_store import UKAutismVectorStore, IndexCompatibilityError
 from .llm_client import UKAutismLLMClient
 
 logger = logging.getLogger(__name__)
@@ -224,7 +224,7 @@ class UKAutismRetriever:
                 "total_returned": len(filtered_results)
             }
             
-        except ChatTimeout:
+        except (ChatTimeout, IndexCompatibilityError):
             raise
         except Exception as e:
             logger.error(f"Retrieval error: {str(e)}")
