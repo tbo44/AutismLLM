@@ -34,6 +34,7 @@ from app.postgres_test_alert_attempts import (
     PostgresTestAlertAttemptStore, create_test_alert_attempt_store,
 )
 from rag import answerer
+from rag import timeout_metrics
 
 # Configure logging
 logging.basicConfig(
@@ -387,10 +388,11 @@ async def chat(query: Query):
         logger.info("event=crisis_response_served")
         return Answer(answer=crisis_response, timestamp=f"Last checked: {timestamp}", sources=[])
 
+    timeout_state = timeout_metrics.ChatTimeoutState()
     try:
         deadline = time.monotonic() + _CHAT_TIMEOUT_SECONDS
         result = await asyncio.wait_for(
-            _run_rag_work(_answer_chat, query, deadline), timeout=_CHAT_TIMEOUT_SECONDS,
+            _run_rag_work(_answer_chat, query, deadline, timeout_state), timeout=_CHAT_TIMEOUT_SECONDS,
         )
         answer_text = result.get("answer", "")
         sources_list = result.get("sources", [])
@@ -399,6 +401,7 @@ async def chat(query: Query):
         return Answer(answer=answer_text, timestamp=f"Last checked: {timestamp}", sources=sources)
 
     except (TimeoutError, answerer.ChatTimeout):
+        timeout_state.record()
         logger.info("event=chat_timeout")
         text = answerer.apply_guardrails(query.question) or answerer.CHAT_TIMEOUT_REPLY
         return Answer(answer=text, timestamp=f"Last checked: {timestamp}", sources=[])
@@ -410,10 +413,13 @@ async def chat(query: Query):
         return Answer(answer=text, timestamp=f"Last checked: {timestamp}", sources=[])
 
 
-def _answer_chat(query: Query, deadline: float):
+def _answer_chat(query: Query, deadline: float, timeout_state=None):
+    metrics_token = timeout_metrics.current_chat.set(timeout_state)
     token = answerer.chat_deadline.set(deadline)
     try:
         answerer.check_chat_deadline()
+        if timeout_state is not None:
+            timeout_state.phase("knowledge_base")
         rag_system = _load_rag_system()
         answerer.check_chat_deadline()
         result = rag_system.answer_question(
@@ -424,6 +430,7 @@ def _answer_chat(query: Query, deadline: float):
         return result
     finally:
         answerer.chat_deadline.reset(token)
+        timeout_metrics.current_chat.reset(metrics_token)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -983,6 +990,7 @@ def _render_admin_html(
     ).read_text(encoding="utf-8")
 
     provider_pause = _provider_pause_display(provider_pause_seconds)
+    timeouts = timeout_metrics.snapshot()["counts"]
 
     def _esc(s: str) -> str:
         return (
@@ -1226,6 +1234,20 @@ def _render_admin_html(
   <span id="providerPauseMessage" class="reindex-msg" role="status"></span>
 </section>
 
+<section aria-labelledby="chatTimeoutHeading">
+  <h2 id="chatTimeoutHeading">Recent chat timeouts</h2>
+  <p>Last 15 minutes (one-second resolution). Local to the serving process only;
+    counts reset on restart and are not combined across servers.
+    Each expired chat is counted once, where it was waiting when it timed out.</p>
+  <ul id="chatTimeoutCounts" aria-live="polite" aria-atomic="true">
+    <li>Provider calls: <span id="timeout-provider">{timeouts['provider']}</span></li>
+    <li>Waiting for the chat worker: <span id="timeout-queue">{timeouts['queue']}</span></li>
+    <li>Local knowledge-base work: <span id="timeout-knowledge_base">{timeouts['knowledge_base']}</span></li>
+  </ul>
+  <button id="chatTimeoutRefresh" type="button" class="reindex-btn" onclick="refreshChatTimeouts()">Refresh timeout counts</button>
+  <span id="chatTimeoutMessage" class="reindex-msg" role="status"></span>
+</section>
+
 {github_backup_html}
 {backup_notification_html}
 {backup_notification_history_html}
@@ -1391,6 +1413,37 @@ def _render_admin_html(
 
 <p class="footer">Maya Admin &mdash; Autism Hounslow &mdash; For internal use only</p>
 <script>
+async function refreshChatTimeouts() {{
+  var button = document.getElementById('chatTimeoutRefresh');
+  if (button.getAttribute('aria-disabled') === 'true') return;
+  var message = document.getElementById('chatTimeoutMessage');
+  button.setAttribute('aria-disabled', 'true');
+  message.textContent = 'Refreshing timeout counts…';
+  try {{
+    var response = await fetch('/admin/chat-timeouts', {{
+      credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(10000)
+    }});
+    if (response.status === 401 || response.status === 403) {{
+      message.textContent = 'Sign in to Maya Admin, then try again. Showing the previous counts.';
+      return;
+    }}
+    if (!response.ok) throw new Error('Timeout counts unavailable');
+    var data = await response.json();
+    var causes = ['provider', 'queue', 'knowledge_base'];
+    if (!data || !data.counts || !causes.every(function(cause) {{
+      return Number.isSafeInteger(data.counts[cause]) && data.counts[cause] >= 0;
+    }})) throw new Error('Invalid timeout counts');
+    causes.forEach(function(cause) {{
+      document.getElementById('timeout-' + cause).textContent = data.counts[cause];
+    }});
+    message.textContent = 'Refreshed.';
+  }} catch (e) {{
+    message.textContent = 'Could not refresh timeout counts. Showing the previous counts; try again.';
+  }} finally {{
+    button.removeAttribute('aria-disabled');
+  }}
+}}
+
 async function refreshProviderPause() {{
   var button = document.getElementById('providerPauseRefresh');
   if (button.getAttribute('aria-disabled') === 'true') return;
@@ -2257,6 +2310,16 @@ async def admin_provider_pause(
         _provider_pause_display(_provider_pause_seconds()),
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/admin/chat-timeouts", response_class=JSONResponse)
+async def admin_chat_timeouts(
+    x_admin_token: str | None = Header(default=None),
+    session_cookie: str | None = Cookie(default=None, alias=_ADMIN_COOKIE_NAME),
+):
+    """Privacy-safe, in-memory snapshot independent of the chat executor."""
+    _check_admin_token(x_admin_token, session_cookie)
+    return JSONResponse(timeout_metrics.snapshot(), headers={"Cache-Control": "no-store"})
 
 
 # ──────────────────────────────────────────────────────────────────────

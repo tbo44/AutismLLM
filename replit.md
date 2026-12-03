@@ -10,6 +10,20 @@ Jurisdiction: United Kingdom (emphasis on England and Hounslow)
 
 # System Architecture
 
+## Chat timeout diagnostics
+Authenticated staff can view **Recent chat timeouts** in `/admin` and refresh it
+without reloading the dashboard. `/admin/chat-timeouts` returns the same read-only,
+no-store summary using the dashboard's session-cookie or `X-Admin-Token` protection.
+Counts cover the last 15 minutes at one-second resolution, separately for provider
+calls, waiting for the single chat worker, and local knowledge-base work (including
+loading and retrieval). Each expired chat counts once, even if its provider worker
+finishes later. This describes where the chat was waiting, not the underlying root
+cause. Counts are bounded in-memory aggregates for the serving process only: they
+reset on restart and are not combined across servers. No questions, provider bodies,
+credentials, or per-chat history are retained by these diagnostics. Reading or
+refreshing the summary never loads the knowledge base, joins its queue, reads chat
+logs, or contacts the provider.
+
 ## Knowledge Base System
 Maya utilizes dual knowledge sources:
 - **Web Crawling System**: Extracts general autism information from trusted UK websites (NHS, NAS, Gov.UK).

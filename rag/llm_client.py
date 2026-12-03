@@ -34,6 +34,7 @@ from openai import OpenAI
 import openai
 
 from .answerer import ChatTimeout, chat_deadline
+from . import timeout_metrics
 from .structured_formatter import StructuredDataFormatter
 
 logger = logging.getLogger(__name__)
@@ -284,12 +285,15 @@ class UKAutismLLMClient:
         token = _provider_deadline.set(deadline)
         try:
             _remaining_provider_seconds()
-            response = self.client.chat.completions.create(**kwargs)
-            _remaining_provider_seconds()
-            return response
-        except (ChatTimeout, openai.APITimeoutError, httpx.TimeoutException) as e:
-            logger.warning("event=llm_provider_timeout stage=%s", stage)
-            raise ChatTimeout() from e
+            with timeout_metrics.provider_work():
+                try:
+                    response = self.client.chat.completions.create(**kwargs)
+                    _remaining_provider_seconds()
+                    return response
+                except (ChatTimeout, openai.APITimeoutError, httpx.TimeoutException) as e:
+                    timeout_metrics.record_provider_timeout()
+                    logger.warning("event=llm_provider_timeout stage=%s", stage)
+                    raise ChatTimeout() from e
         finally:
             _provider_deadline.reset(token)
 
