@@ -155,6 +155,38 @@ async def _run_rag_work(func, *args):
     return await asyncio.get_running_loop().run_in_executor(_rag_executor, func, *args)
 
 
+class _ChatDisconnected(Exception):
+    """The visitor left before their answer was ready."""
+
+
+async def _run_chat_work(request: Request, *args):
+    async def wait_for_disconnect():
+        # FastAPI has already read and validated the complete request body.
+        # A normal HTTP route is not automatically cancelled on this event.
+        while True:
+            message = await request.receive()
+            if message["type"] == "http.disconnect":
+                return
+
+    work = asyncio.create_task(_run_rag_work(_answer_chat, *args))
+    disconnected = asyncio.create_task(wait_for_disconnect())
+    try:
+        done, _ = await asyncio.wait(
+            (work, disconnected), return_when=asyncio.FIRST_COMPLETED,
+        )
+        if disconnected in done:
+            disconnected.result()
+            raise _ChatDisconnected
+        return work.result()
+    finally:
+        # Cancelling work propagates to the executor future, dropping queued
+        # jobs. Already-running synchronous work still owns the sole worker.
+        # Also stop listening on success, timeout, or caller cancellation.
+        work.cancel()
+        disconnected.cancel()
+        await asyncio.gather(work, disconnected, return_exceptions=True)
+
+
 async def initialize_rag_background():
     global _rag_system, _startup_complete, _startup_failed
     _startup_complete = False
@@ -374,7 +406,7 @@ def _check_rag_warmup():
 
 
 @app.post("/chat", response_model=Answer)
-async def chat(query: Query):
+async def chat(query: Query, request: Request):
     """Answer questions using the RAG pipeline with safety guardrails."""
     london_tz = pytz.timezone("Europe/London")
     timestamp = datetime.now(london_tz).strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -392,7 +424,7 @@ async def chat(query: Query):
     try:
         deadline = time.monotonic() + _CHAT_TIMEOUT_SECONDS
         result = await asyncio.wait_for(
-            _run_rag_work(_answer_chat, query, deadline, timeout_state), timeout=_CHAT_TIMEOUT_SECONDS,
+            _run_chat_work(request, query, deadline, timeout_state), timeout=_CHAT_TIMEOUT_SECONDS,
         )
         answer_text = result.get("answer", "")
         sources_list = result.get("sources", [])
@@ -400,6 +432,8 @@ async def chat(query: Query):
         sources = [Source(**src) for src in sources_list]
         return Answer(answer=answer_text, timestamp=f"Last checked: {timestamp}", sources=sources)
 
+    except _ChatDisconnected:
+        return JSONResponse(status_code=499, content={"detail": "Client disconnected"})
     except (TimeoutError, answerer.ChatTimeout):
         timeout_state.record()
         logger.info("event=chat_timeout")

@@ -19,6 +19,17 @@ Use cancellable async connection I/O behind the synchronous pipeline, rather tha
 
 Keep crisis guidance outside the whole knowledge-base queue, not just ahead of calls to the provider or in the error fallback. A stalled initialization never reaches either of those checks. Verify that a crisis request completes before releasing the blocked worker, while ordinary questions still wait their turn.
 
+Test browser abandonment with an explicit ASGI disconnect event as well as
+cancelling the requesting task.
+
+**Why:** In-process HTTP clients can propagate task cancellation to the route,
+masking the fact that a real browser disconnect need not cancel a normal HTTP
+handler. Passing cancellation tests alone does not establish queue removal.
+
+**How to apply:** Deliver the complete body first, occupy the single worker,
+then inject the disconnect without cancelling the route. Drain the worker
+before asserting that no abandoned provider call ran.
+
 Timeout diagnostics describe the phase where waiting expired, not a proven root
 cause. Treat a user-facing deadline and a later provider timeout as one incident.
 

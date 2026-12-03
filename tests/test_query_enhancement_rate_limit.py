@@ -378,6 +378,115 @@ def test_admin_shows_provider_pause_status_while_chat_is_stalled(transport_clien
     asyncio.run(scenario())
 
 
+def test_asgi_disconnect_drops_queued_chat_before_provider(transport_client, monkeypatch):
+    from app import main
+
+    abandoned_question = "How do I apply for PIP?"
+    respond = Mock(return_value=httpx.Response(
+        429, headers={"Retry-After": "45"}, json={"error": {"message": "Too many requests"}},
+    ))
+    search = Mock(side_effect=AssertionError("Disconnected chat must not search"))
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        worker_entered = asyncio.Event()
+        queued_submitted = asyncio.Event()
+        body_read = asyncio.Event()
+        release_worker = Event()
+        incoming = asyncio.Queue()
+        sent = []
+        submit = main._rag_executor.submit
+
+        def observe_submission(func, *args, **kwargs):
+            future = submit(func, *args, **kwargs)
+            if func is main._answer_chat and args[0].question == abandoned_question:
+                queued_submitted.set()
+            return future
+
+        monkeypatch.setattr(main._rag_executor, "submit", observe_submission)
+
+        def block_worker():
+            loop.call_soon_threadsafe(worker_entered.set)
+            assert release_worker.wait(timeout=5), "Test never released occupied worker"
+
+        async def receive():
+            message = await incoming.get()
+            if message["type"] == "http.request":
+                body_read.set()
+            return message
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1", "method": "POST", "scheme": "http",
+            "path": "/chat", "raw_path": b"/chat", "query_string": b"",
+            "root_path": "", "headers": [(b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 123), "server": ("test", 80),
+        }
+        await incoming.put({
+            "type": "http.request",
+            "body": json.dumps({"question": abandoned_question}).encode(),
+            "more_body": False,
+        })
+        with httpx.Client(transport=httpx.MockTransport(respond)) as provider:
+            llm_client = transport_client(provider)
+            chat_client(monkeypatch, llm_client, search)
+            blocker = asyncio.create_task(main._run_rag_work(block_worker))
+            abandoned = None
+            try:
+                await asyncio.wait_for(worker_entered.wait(), timeout=2)
+                abandoned = asyncio.create_task(main.app(scope, receive, send))
+                await asyncio.wait_for(body_read.wait(), timeout=2)
+                await asyncio.wait_for(queued_submitted.wait(), timeout=2)
+                assert not abandoned.done()
+                respond.assert_not_called()
+
+                # Inject the browser event, not cancellation of the route task.
+                await incoming.put({"type": "http.disconnect"})
+                await asyncio.wait_for(asyncio.shield(abandoned), timeout=2)
+                assert not abandoned.cancelled()
+                assert sent[0]["type"] == "http.response.start"
+                assert sent[0]["status"] == 499
+                respond.assert_not_called()
+
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+                ) as api:
+                    crisis = await asyncio.wait_for(api.post("/chat", json={
+                        "question": "I feel suicidal. What should I do?",
+                    }), timeout=2)
+                    assert crisis.status_code == 200
+                    assert "call 999" in crisis.json()["answer"]
+                    assert not blocker.done(), "Urgent help must not wait for the worker"
+                    respond.assert_not_called()
+            finally:
+                release_worker.set()
+                if abandoned is not None and not abandoned.done():
+                    abandoned.cancel()
+                await asyncio.gather(
+                    blocker, *([abandoned] if abandoned is not None else []),
+                    return_exceptions=True,
+                )
+                # Flush cancelled executor entries before checking for late calls.
+                await asyncio.wait_for(main._run_rag_work(lambda: None), timeout=2)
+
+            respond.assert_not_called()
+            search.assert_not_called()
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+            ) as api:
+                survivor = await asyncio.wait_for(api.post("/chat", json={
+                    "question": "What is an EHCP?",
+                }), timeout=2)
+                assert survivor.status_code == 200
+                assert "temporarily unavailable due to a rate limit" in survivor.json()["answer"]
+            respond.assert_called_once()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("cancel_running", [False, True], ids=["queued", "running"])
 def test_cancelled_chat_does_not_start_extra_provider_calls(
     transport_client, monkeypatch, cancel_running,
