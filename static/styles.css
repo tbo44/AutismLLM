@@ -65,6 +65,26 @@ body {
     text-align: center;
 }
 
+/* Native call links stay readable and offer a generous touch target. */
+a.crisis-call {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 4px 6px;
+    vertical-align: middle;
+    white-space: nowrap;
+    color: inherit;
+    font-weight: 700;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
+a.crisis-call:focus-visible {
+    outline: 3px solid currentColor;
+    outline-offset: 2px;
+    border-radius: 3px;
+}
+
 /* ── App container ── */
 .app-container {
     width: 100%;

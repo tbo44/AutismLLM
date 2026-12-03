@@ -118,6 +118,8 @@ process.stdin.on('end', () => {
     if (payload.op === 'render') {
         // Exercise the full renderAnswer path (parses markdown/sections → annotates)
         result = app.renderAnswer(payload.raw, payload.msg || { content: payload.raw });
+    } else if (payload.op === 'sources') {
+        result = app.buildSourcesHTML(payload.sources);
     } else {
         // Default: just annotateAcronyms
         result = app.annotateAcronyms(payload.html, seen);
