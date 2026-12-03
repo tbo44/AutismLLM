@@ -6,7 +6,7 @@ let raw = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { raw += chunk; });
 process.stdin.on('end', async () => {
-    const { script, cacheSnapshots } = JSON.parse(raw);
+    const { script, cacheSnapshots, statusSnapshots } = JSON.parse(raw);
     const elements = new Map();
     const requests = [];
     let intervalCallback = null;
@@ -96,6 +96,18 @@ process.stdin.on('end', async () => {
     });
 
     vm.runInContext(script, context);
+    if (statusSnapshots) {
+        const snapshots = statusSnapshots.map(status => {
+            context._applyStatus({ ...complete, ...status });
+            return {
+                badge: element('kbStatusBadge').innerHTML,
+                message: element('reindexMsg').textContent,
+                details: element('kbDetails').textContent,
+            };
+        });
+        process.stdout.write(JSON.stringify(snapshots));
+        return;
+    }
     if (cacheSnapshots) {
         const snapshots = cacheSnapshots.map(cache => {
             context._applyStatus({ ...complete, cache });

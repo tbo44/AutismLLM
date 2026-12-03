@@ -1,7 +1,11 @@
 """Admin crawl status uses post-deduplication counts, without live services."""
 
 import asyncio
+import json
+import re
+import subprocess
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -30,6 +34,7 @@ def admin_crawl(monkeypatch, tmp_path):
     })
     monkeypatch.setattr(main, "_rag_system", None)
     monkeypatch.setattr(main, "_startup_complete", False)
+    real_record_result = main._record_reindex_result
     record_result = Mock()
     monkeypatch.setattr(main, "_record_reindex_result", record_result)
     reload_rag = Mock(return_value=object())
@@ -54,6 +59,7 @@ def admin_crawl(monkeypatch, tmp_path):
     return SimpleNamespace(
         crawl=crawl, save=save, dedupe=dedupe, store=store,
         importer=importer, reload_rag=reload_rag, record_result=record_result,
+        real_record_result=real_record_result,
     )
 
 
@@ -95,6 +101,7 @@ def test_admin_crawl_reports_post_deduplication_counts(admin_crawl, case):
     result = main._crawl_status["last_result"]
     assert result["success"] is True
     assert result["index_success"] is True
+    assert result["reload_success"] is True
     assert result["seed_chunks"] == 2
     assert result["crawled_chunks"] == len(retained)
     assert result["total_chunks"] == 2 + len(retained)
@@ -126,3 +133,78 @@ def test_admin_crawl_replaces_stale_result_and_finishes(admin_crawl):
     assert main._rag_system is admin_crawl.reload_rag.return_value
     assert main._startup_complete is True
     admin_crawl.record_result.assert_called_once_with("manual-crawl", result)
+
+
+@pytest.mark.parametrize("already_running", [True, False])
+@pytest.mark.parametrize("failed_refresh", [True, False])
+def test_successful_rebuild_with_failed_reload_is_reported_accurately(
+    admin_crawl, monkeypatch, already_running, failed_refresh,
+):
+    """A failed hot reload is not a failed rebuild or a refreshed assistant."""
+    original_rag = object() if already_running else None
+    monkeypatch.setattr(main, "_rag_system", original_rag)
+    monkeypatch.setattr(main, "_startup_complete", already_running)
+    admin_crawl.reload_rag.side_effect = RuntimeError("Model reload unavailable")
+    admin_crawl.importer.import_file.return_value = [_chunk("https://example.com/seed")]
+    admin_crawl.store.get_collection_stats.return_value = {"total_chunks": 1}
+    failed_urls = ["https://example.com/unavailable"] if failed_refresh else []
+
+    async def crawl(**kwargs):
+        kwargs["refresh_report"]["failed_urls"] = failed_urls
+        return []
+
+    admin_crawl.crawl.side_effect = crawl
+    history_logger = Mock()
+    notify = Mock()
+    monkeypatch.setattr(main, "_reindex_logger", history_logger)
+    monkeypatch.setattr(main.notifications, "notify_reindex_failure_async", notify)
+    record = Mock(wraps=admin_crawl.real_record_result)
+    monkeypatch.setattr(main, "_record_reindex_result", record)
+
+    asyncio.run(main._run_crawl_and_reindex_background(source="manual-expiring-crawl"))
+
+    result = main._crawl_status["last_result"]
+    assert result["success"] is False
+    assert result["index_success"] is True
+    assert result["reload_success"] is False
+    assert result["total_chunks"] == result["seed_chunks"] == 1
+    assert result["crawled_chunks"] == 0
+    assert result["failed_refresh_urls"] == failed_urls
+    assert result["failed_refresh_count"] == len(failed_urls)
+    assert "Index rebuilt successfully" in result["error"]
+    assert "Model reload unavailable" in result["error"]
+    assert "running assistant was not refreshed" in result["error"]
+    assert main._crawl_status["running"] is False
+    datetime.fromisoformat(main._crawl_status["last_run"].replace("Z", "+00:00"))
+    assert main._rag_system is original_rag
+    assert main._startup_complete is already_running
+    admin_crawl.store.add_documents.assert_called_once()
+    admin_crawl.reload_rag.assert_called_once_with()
+    record.assert_called_once_with("manual-expiring-crawl", result)
+    history_logger.info.assert_not_called()
+    assert "FAILURE" in history_logger.warning.call_args.args[0]
+    assert "running assistant was not refreshed" in history_logger.warning.call_args.args[0]
+    alert = main._crawl_status["alert"]
+    assert alert["message"].startswith("Assistant reload failed (manual-expiring-crawl):")
+    notify.assert_called_once_with("manual-expiring-crawl", result["error"], alert["at"])
+
+    # Both initial HTML and live polling must identify the reload phase correctly.
+    html = main._render_admin_html(
+        [], {"top_sources": [], "questions_7d": 0, "total_questions": 0},
+        main._crawl_status,
+    )
+    assert '>Reload failed</span>' in html
+    assert "Index rebuilt successfully" in html
+    script, = re.findall(r"<script\b[^>]*>(.*?)</script>", html, re.DOTALL)
+    executed = subprocess.run(
+        ["node", str(Path(__file__).with_name("admin_history_runner.cjs"))],
+        input=json.dumps({"script": script, "statusSnapshots": [main._crawl_status]}),
+        text=True, capture_output=True, timeout=15,
+    )
+    assert executed.returncode == 0, executed.stderr
+    snapshot, = json.loads(executed.stdout)
+    assert "Reload failed" in snapshot["badge"]
+    assert snapshot["message"].startswith("Assistant reload failed:")
+    assert "Index rebuilt successfully" in snapshot["details"]
+    assert "running assistant was not refreshed" in snapshot["message"]
+    assert "finished successfully" not in snapshot["message"]
